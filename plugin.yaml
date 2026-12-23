@@ -1,5 +1,5 @@
 id: whalelife-console
 name: WL桌面控制台
-version: 0.1.1
+version: 0.1.2
 description: WL桌面控制台：对话界面按时间线合并各来源消息、工作模式的深度思考与行动展示
 apiVersion: "1.0.0"

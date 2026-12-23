@@ -191,12 +191,42 @@ export async function apply(ctx: Context) {
     await writeSettingsFile(cur);
     return v;
   };
-  const desktopRunning = () => new Promise<boolean>((resolve) => {
+  // 本实例的 Web 端口：读实例根目录 config/config.json 的 web.port（默认 9270）。
+  // 多实例并行时每个实例的 config 各不相同，桌面端必须连回自己那个端口，不能写死 9270。
+  const instancePort = async (): Promise<number> => {
+    try {
+      const cfgPath = join(pluginDir, '..', '..', 'config', 'config.json');
+      const cfg = JSON.parse(await readFile(cfgPath, 'utf8'));
+      const p = Number(cfg && cfg.web ? cfg.web.port : 0);
+      return Number.isFinite(p) && p > 0 && p < 65536 ? p : 9270;
+    } catch { return 9270; }
+  };
+  const portFromHostHeader = (req: any, fallback: number): number => {
+    try {
+      const h = String((req && req.headers && req.headers.host) || '');
+      const m = /:(\d+)$/.exec(h);
+      const p = m ? Number(m[1]) : 0;
+      return p > 0 && p < 65536 ? p : fallback;
+    } catch { return fallback; }
+  };
+  // 判断“本实例的桌面端”是否在跑：按命令行里的 --port 认，不再把所有 Halcyon.exe 都算进来
+  const desktopRunning = (port: number) => new Promise<boolean>((resolve) => {
     if (process.platform !== 'win32') return resolve(false);
     try {
-      execFile('tasklist', ['/FI', 'IMAGENAME eq Halcyon.exe', '/NH'], { windowsHide: true, timeout: 4000 }, (err, stdout) => {
-        if (err) return resolve(false);
-        resolve(/halcyon\.exe/i.test(String(stdout || '')));
+      const ps = "Get-CimInstance Win32_Process -Filter \"Name='Halcyon.exe'\" | ForEach-Object { $_.CommandLine }";
+      execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 8000 }, (err, stdout) => {
+        if (err) {
+          try {
+            execFile('tasklist', ['/FI', 'IMAGENAME eq Halcyon.exe', '/NH'], { windowsHide: true, timeout: 4000 }, (e2, out2) => {
+              resolve(!e2 && /halcyon\.exe/i.test(String(out2 || '')));
+            });
+          } catch { resolve(false); }
+          return;
+        }
+        const lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (!lines.length) return resolve(false);
+        const re = new RegExp('(^|\\s)--port\\s+' + port + '(\\s|$)');
+        resolve(lines.some((l) => re.test(l)));
       });
     } catch { resolve(false); }
   });
@@ -213,10 +243,11 @@ export async function apply(ctx: Context) {
       const dir = join(pluginDir, 'desktop');
       const exe = join(dir, 'Halcyon.exe');
       if (!existsSync(exe)) return;
-      if (await desktopRunning()) return;
+      const port = await instancePort();
+      if (await desktopRunning(port)) return;
       setTimeout(() => {
         try {
-          const child = spawn(exe, [], { cwd: dir, detached: true, stdio: 'ignore' });
+          const child = spawn(exe, ['--port', String(port)], { cwd: dir, detached: true, stdio: 'ignore' });
           child.on('error', () => {});
           child.unref();
         } catch { /* 启动失败不影响服务 */ }
@@ -790,24 +821,30 @@ export async function apply(ctx: Context) {
   });
 
   // —— 桌面端入口：插件管理里的「设置」页给一个启动按钮，省得有人到目录深处去翻 Halcyon.exe ——
-  const launchDesktop = async () => {
+  const launchDesktop = async (port: number) => {
     const dir = join(pluginDir, 'desktop');
     const exe = join(dir, 'Halcyon.exe');
     if (!existsSync(exe)) throw Object.assign(new Error('找不到 Halcyon.exe：' + exe), { status: 404 });
-    if (await desktopRunning()) return { ok: true, running: true, started: false, exe };
-    const child = spawn(exe, [], { cwd: dir, detached: true, stdio: 'ignore' });
+    if (await desktopRunning(port)) return { ok: true, running: true, started: false, exe, port };
+    const child = spawn(exe, ['--port', String(port)], { cwd: dir, detached: true, stdio: 'ignore' });
     child.on('error', () => {});
     child.unref();
-    return { ok: true, running: true, started: true, exe };
+    return { ok: true, running: true, started: true, exe, port };
   };
 
-  ctx.web.api(`${PREFIX}/api/desktop-launch`, async (_req: any, res: any) => {
-    try { sendJson(res, 200, await launchDesktop()); }
+  ctx.web.api(`${PREFIX}/api/desktop-launch`, async (req: any, res: any) => {
+    try {
+      const port = portFromHostHeader(req, await instancePort());
+      sendJson(res, 200, await launchDesktop(port));
+    }
     catch (e: any) { sendJson(res, e?.status || 500, { error: String(e?.message ?? e) }); }
   });
 
-  ctx.web.page(`${PREFIX}/api/desktop-status`, async (_req: any, res: any) => {
-    try { sendJson(res, 200, { running: await desktopRunning() }); }
+  ctx.web.page(`${PREFIX}/api/desktop-status`, async (req: any, res: any) => {
+    try {
+      const port = portFromHostHeader(req, await instancePort());
+      sendJson(res, 200, { running: await desktopRunning(port) });
+    }
     catch (e: any) { sendJson(res, 500, { error: String(e?.message ?? e) }); }
   });
 

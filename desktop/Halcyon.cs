@@ -712,11 +712,103 @@ namespace HalcyonDesktop
 
     static class Api
     {
-        public const string Base = "http://127.0.0.1:9270";
-        public const string PluginBase = Base + "/plugins/whalelife-console";
+        // 目标实例地址：由 --port 启动参数或本实例根目录 config/config.json 的 web.port 决定，
+        // 不再写死 9270。连接前还要确认监听这个端口的进程确实属于本实例（见 RefreshConfirmed）。
+        public static string Host = "127.0.0.1";
+        public static int Port = 0;
+        public static bool Confirmed = false;
+        public static string Base { get { return "http://" + Host + ":" + (Port > 0 ? Port : 9270); } }
+        public static string PluginBase { get { return Base + "/plugins/whalelife-console"; } }
 
         private static string _cookie = null;
         private static readonly object _lock = new object();
+        private static long _lastConfirmMs = 0;
+        private static bool _lastConfirmOk = false;
+
+        // 统一路径写法，比较实例根目录用
+        public static string NormPath(string p)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(p)) return "";
+                return Path.GetFullPath(p).TrimEnd('\\', '/').ToLowerInvariant();
+            }
+            catch { return (p ?? "").TrimEnd('\\', '/').ToLowerInvariant(); }
+        }
+
+        public static string NormalizeRoot() { return NormPath(ResolveRoot()); }
+
+        // 读本实例根目录 config 里的 web.port（--port 没给时用）
+        private static int ReadWebPort()
+        {
+            try
+            {
+                string root = ResolveRoot();
+                if (string.IsNullOrEmpty(root)) return 0;
+                string cfg = Path.Combine(root, "config", "config.json");
+                if (!File.Exists(cfg)) return 0;
+                var js = new JavaScriptSerializer();
+                js.MaxJsonLength = int.MaxValue;
+                var d = (Dictionary<string, object>)js.DeserializeObject(File.ReadAllText(cfg, Encoding.UTF8));
+                var web = d.ContainsKey("web") ? d["web"] as Dictionary<string, object> : null;
+                if (web == null || !web.ContainsKey("port") || web["port"] == null) return 0;
+                int pp;
+                return int.TryParse(Convert.ToString(web["port"]), out pp) ? pp : 0;
+            }
+            catch { return 0; }
+        }
+
+        // 启动时调用一次：定下目标端口（--port 优先，其次本实例 config 的 web.port）
+        public static void Init(string[] args)
+        {
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length - 1; i++)
+                {
+                    int ap;
+                    if (args[i] == "--port" && int.TryParse(args[i + 1], out ap) && ap > 0 && ap < 65536)
+                    {
+                        Port = ap;
+                        break;
+                    }
+                }
+            }
+            _rootCache = null;
+            ResolveRoot();
+            if (Port <= 0)
+            {
+                int cp = ReadWebPort();
+                Port = cp > 0 ? cp : 0;
+            }
+            RefreshConfirmed(true);
+        }
+
+        // 确认监听 Port 的进程属于本实例：该进程（WL 工作进程）的命令行/路径能回溯到同一个根目录。
+        // 认不准就返回 false —— 此时不登录（不把密码送过去），也不去停止任何进程。
+        public static bool RefreshConfirmed(bool force)
+        {
+            long now = Ui.NowMs();
+            if (!force && now - _lastConfirmMs < 2500) return _lastConfirmOk;
+            bool ok = false;
+            try
+            {
+                if (Port > 0)
+                {
+                    int pid = MainForm.FindListeningPid(Port);
+                    if (pid > 0)
+                    {
+                        string mine = ResolveRoot();
+                        string theirs = RootFromProcess(pid);
+                        ok = !string.IsNullOrEmpty(mine) && !string.IsNullOrEmpty(theirs) && NormPath(mine) == NormPath(theirs);
+                    }
+                }
+            }
+            catch { ok = false; }
+            _lastConfirmMs = now;
+            _lastConfirmOk = ok;
+            Confirmed = ok;
+            return ok;
+        }
 
         // ===== 本体根目录解析（兼容插件商店安装、插件与本体分离、盘符/路径变化） =====
         // 优先级：环境变量 WHALELIFE_ROOT → 插件目录/父目录的 root 指针 → 逐级向上找标记
@@ -792,14 +884,18 @@ namespace HalcyonDesktop
             }
             catch { }
 
-            // 4) 从监听 9270 的本体进程命令行 / 可执行路径反推（插件与本体分离时最有效）
+            // 4) 从监听本实例端口的本体进程命令行 / 可执行路径反推（插件与本体分离时最有效）
+            //    端口还没定（手动双击启动、没读到 --port 或 config）就不猜 9270，免得摸到别的实例身上
             try
             {
-                int pid = MainForm.FindListeningPid(9270);
-                if (pid > 0)
+                if (Port > 0 && Port < 65536)
                 {
-                    string fromProc = RootFromProcess(pid);
-                    if (!string.IsNullOrEmpty(fromProc)) return fromProc;
+                    int pid = MainForm.FindListeningPid(Port);
+                    if (pid > 0)
+                    {
+                        string fromProc = RootFromProcess(pid);
+                        if (!string.IsNullOrEmpty(fromProc)) return fromProc;
+                    }
                 }
             }
             catch { }
@@ -843,7 +939,7 @@ namespace HalcyonDesktop
             return "";
         }
 
-        private static string RootFromProcess(int pid)
+        public static string RootFromProcess(int pid)
         {
             try
             {
@@ -907,6 +1003,8 @@ namespace HalcyonDesktop
         {
             lock (_lock)
             {
+                // 认不准这个端口是谁的，就别把密码送过去
+                if (!RefreshConfirmed(false)) return null;
                 using (var wc = new LongWebClient())
                 {
                     wc.Encoding = Encoding.UTF8;
@@ -934,6 +1032,7 @@ namespace HalcyonDesktop
         {
             lock (_lock)
             {
+                if (!RefreshConfirmed(false)) return false;
                 using (var wc = new LongWebClient())
                 {
                     wc.Encoding = Encoding.UTF8;
@@ -979,7 +1078,8 @@ namespace HalcyonDesktop
             {
                 wc.Encoding = Encoding.UTF8;
                 wc.Proxy = null;
-                wc.Headers[HttpRequestHeader.Cookie] = CookieHeader();
+                string ck = CookieHeader();
+                if (!string.IsNullOrEmpty(ck)) wc.Headers[HttpRequestHeader.Cookie] = ck;
                 return wc.DownloadString(url);
             }
         }
@@ -990,7 +1090,8 @@ namespace HalcyonDesktop
             {
                 wc.Encoding = Encoding.UTF8;
                 wc.Proxy = null;
-                wc.Headers[HttpRequestHeader.Cookie] = CookieHeader();
+                string ck = CookieHeader();
+                if (!string.IsNullOrEmpty(ck)) wc.Headers[HttpRequestHeader.Cookie] = ck;
                 wc.Headers[HttpRequestHeader.ContentType] = "application/json; charset=utf-8";
                 return wc.UploadString(url, "POST", json);
             }
@@ -1002,7 +1103,7 @@ namespace HalcyonDesktop
             catch (WebException ex)
             {
                 if (!Is401(ex)) throw;
-                Login();
+                if (string.IsNullOrEmpty(Login())) throw;
                 return GetOnce(url);
             }
         }
@@ -1013,7 +1114,7 @@ namespace HalcyonDesktop
             catch (WebException ex)
             {
                 if (!Is401(ex)) throw;
-                Login();
+                if (string.IsNullOrEmpty(Login())) throw;
                 return PostOnce(url, json);
             }
         }
@@ -11418,6 +11519,7 @@ namespace HalcyonDesktop
         {
             try
             {
+                if (!Api.RefreshConfirmed(false)) return false;
                 string ck = Api.CookieHeader();
                 try { return ProbeStatus(ck); }
                 catch (WebException ex)
@@ -12211,8 +12313,8 @@ namespace HalcyonDesktop
                 };
             }
             catch { }
-            // 网页端设置了访问密码时，桌面端启动默认上锁
-            if (Api.HasWebPassword()) LockApp();
+            // 网页端设置了访问密码时，桌面端启动默认上锁（确认连的就是本实例才上锁）
+            if (Api.HasWebPassword() && Api.RefreshConfirmed(true)) LockApp();
         }
 
         private void ApplyThemeAll()
@@ -12444,7 +12546,9 @@ namespace HalcyonDesktop
             bool stopping = trunkStopping;
             ThreadPool.QueueUserWorkItem(delegate
             {
-                bool run = PortListening(9270);
+                bool run = PortListening(Api.Port);
+                if (run) Api.RefreshConfirmed(false);
+                else Api.Confirmed = false;
                 bool forceKill = false;
                 Ui.Invoke(this, delegate
                 {
@@ -12514,8 +12618,8 @@ namespace HalcyonDesktop
                         {
                             try
                             {
-                                int hp = FindListeningPid(9270);
-                                if (hp > 0) { try { using (var p = System.Diagnostics.Process.GetProcessById(hp)) { p.Kill(); } } catch { } }
+                                int hp = FindListeningPid(Api.Port);
+                                if (hp > 0 && Api.RefreshConfirmed(true)) { try { using (var p = System.Diagnostics.Process.GetProcessById(hp)) { p.Kill(); } } catch { } }
                             }
                             catch { }
                         });
@@ -12537,8 +12641,14 @@ namespace HalcyonDesktop
         private void LaunchTrunk(bool userAction)
         {
             if (trunkStarting) { if (userAction) ShowTrunkFeedback("正在启动…", true); return; }
-            if (PortListening(9270))
+            if (PortListening(Api.Port))
             {
+                if (!Api.RefreshConfirmed(true))
+                {
+                    if (userAction) ShowTrunkFeedback("端口被占用", false);
+                    InvalidateTitle();
+                    return;
+                }
                 trunkRunning = true;
                 if (userAction) ShowTrunkFeedback("已在运行", true);
                 InvalidateTitle();
@@ -12580,10 +12690,18 @@ namespace HalcyonDesktop
         private void StopTrunk(bool userAction)
         {
             if (trunkStopping) return;
-            if (!PortListening(9270))
+            if (!PortListening(Api.Port))
             {
                 trunkRunning = false;
                 if (userAction) ShowTrunkFeedback("未在运行", false);
+                InvalidateTitle();
+                return;
+            }
+            // 只有确认监听这个端口的确实属于本实例，才动手停；否则怕误杀别的实例或别的服务
+            if (!Api.RefreshConfirmed(true))
+            {
+                trunkRunning = false;
+                if (userAction) ShowTrunkFeedback("不是本实例", false);
                 InvalidateTitle();
                 return;
             }
@@ -12696,7 +12814,8 @@ namespace HalcyonDesktop
         {
             try
             {
-                int hostPid = FindListeningPid(9270);
+                if (!Api.RefreshConfirmed(true)) return false;
+                int hostPid = FindListeningPid(Api.Port);
                 if (hostPid <= 0) return true;
                 int supPid;
                 string hostName;
@@ -13511,7 +13630,44 @@ namespace HalcyonDesktop
         public static readonly int ActivateMessage = RegisterWindowMessage("HalcyonActivateInstance");
 
         private const int SW_RESTORE = 9;
-        private const string InstanceMutexName = "Local\\HalcyonDesktop_SingleInstance";
+        // 每个实例（端口）各用一把单实例锁：A、B 两个实例的窗口可以同时开着，互不顶替
+        private static string InstanceMutexName { get { return "Local\\HalcyonDesktop_SingleInstance_" + Api.Port; } }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int maxCount);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        // 找“同一个实例”已经开着的窗口：标题是 Halcyon，且那个进程能回溯到同一个实例根目录
+        private static IntPtr FindExistingWindow()
+        {
+            IntPtr found = IntPtr.Zero;
+            string mine = Api.NormalizeRoot();
+            try
+            {
+                EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    int len = GetWindowTextLength(h);
+                    if (len <= 0 || len > 64) return true;
+                    var sb = new StringBuilder(len + 2);
+                    GetWindowText(h, sb, sb.Capacity);
+                    if (sb.ToString() != "Halcyon") return true;
+                    uint wpid;
+                    GetWindowThreadProcessId(h, out wpid);
+                    if (wpid == 0) return true;
+                    string theirs = Api.RootFromProcess((int)wpid);
+                    if (!string.IsNullOrEmpty(mine) && mine == Api.NormPath(theirs)) { found = h; return false; }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
 
         private static void SignalExistingInstance()
         {
@@ -13520,7 +13676,7 @@ namespace HalcyonDesktop
                 AllowSetForegroundWindow(-1);
                 for (int i = 0; i < 20; i++)
                 {
-                    IntPtr h = FindWindow(null, "Halcyon");
+                    IntPtr h = FindExistingWindow();
                     if (h != IntPtr.Zero)
                     {
                         if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
@@ -13599,7 +13755,16 @@ namespace HalcyonDesktop
             try
             {
                 File.WriteAllText(MarkerPath(), DateTime.Now.ToString("O"));
-                System.Diagnostics.Process.Start("explorer.exe", "\"" + Application.ExecutablePath + "\"");
+                // 重启时把命令行参数（--port 等）一并带过去，别把本实例的地址丢了
+                string extra = "";
+                string[] argv = Environment.GetCommandLineArgs();
+                for (int i = 1; i < argv.Length; i++)
+                {
+                    string a = argv[i] ?? "";
+                    if (a.IndexOf('"') >= 0 || a.IndexOf(' ') >= 0 || a.IndexOf('\t') >= 0) a = "\"" + a.Replace("\"", "") + "\"";
+                    extra += " " + a;
+                }
+                System.Diagnostics.Process.Start("explorer.exe", "\"" + Application.ExecutablePath + "\"" + extra);
             }
             catch
             {
@@ -13616,6 +13781,8 @@ namespace HalcyonDesktop
             {
                 // 先完成终端启动时的 Explorer 重启，再抢占单实例锁，避免交接窗口期误判。
                 try { if (ShellRelaunch()) return; } catch { }
+                // 定下本实例的端口（--port 参数，或本实例根目录 config），并确认监听者属于本实例
+                Api.Init(Environment.GetCommandLineArgs());
                 Mutex mutex = null;
                 bool owned = false;
                 try
