@@ -182,7 +182,8 @@ export async function apply(ctx: Context) {
     return seg;
   };
   // 启动时自动打开桌面端（只存插件自己的设置，不改主干）
-  const loadDesktopStartup = async () => (await readSettingsFile()).desktopStartup === true;
+  // 没写过设置文件时按开启算：新装的机器一启动 WL 就把桌面端弹出来，不用去目录里翻 exe
+  const loadDesktopStartup = async () => (await readSettingsFile()).desktopStartup !== false;
   const saveDesktopStartup = async (v: unknown) => {
     if (typeof v !== 'boolean') throw Object.assign(new Error('启动时自动打开桌面端须设为开启或关闭'), { status: 400 });
     const cur = await readSettingsFile();
@@ -787,6 +788,35 @@ export async function apply(ctx: Context) {
     try { sendJson(res, 200, await loadSeg()); }
     catch (e: any) { sendJson(res, 500, { error: String(e?.message ?? e) }); }
   });
+
+  // —— 桌面端入口：插件管理里的「设置」页给一个启动按钮，省得有人到目录深处去翻 Halcyon.exe ——
+  const launchDesktop = async () => {
+    const dir = join(pluginDir, 'desktop');
+    const exe = join(dir, 'Halcyon.exe');
+    if (!existsSync(exe)) throw Object.assign(new Error('找不到 Halcyon.exe：' + exe), { status: 404 });
+    if (await desktopRunning()) return { ok: true, running: true, started: false, exe };
+    const child = spawn(exe, [], { cwd: dir, detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+    return { ok: true, running: true, started: true, exe };
+  };
+
+  ctx.web.api(`${PREFIX}/api/desktop-launch`, async (_req: any, res: any) => {
+    try { sendJson(res, 200, await launchDesktop()); }
+    catch (e: any) { sendJson(res, e?.status || 500, { error: String(e?.message ?? e) }); }
+  });
+
+  ctx.web.page(`${PREFIX}/api/desktop-status`, async (_req: any, res: any) => {
+    try { sendJson(res, 200, { running: await desktopRunning() }); }
+    catch (e: any) { sendJson(res, 500, { error: String(e?.message ?? e) }); }
+  });
+
+  // 插件管理里的「设置」入口：一个启动按钮，加一个开机自启开关
+  const HALCYON_SETTINGS_PAGE = "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>WL桌面控制台</title>\n<style>\n  :root { color-scheme: dark; }\n  * { box-sizing: border-box; }\n  body { margin: 0; padding: 28px 24px; background: #17191e; color: #e6e8ec;\n         font: 14px/1.7 \"Segoe UI\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", sans-serif; }\n  .wrap { max-width: 560px; }\n  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }\n  .sub { margin: 0 0 22px; color: #9aa0ab; }\n  .card { background: #1e2128; border: 1px solid #2b2f38; border-radius: 10px; padding: 18px; }\n  .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }\n  .label { color: #9aa0ab; }\n  #status { font-weight: 600; }\n  #status.on { color: #6cc98a; }\n  #status.off { color: #9aa0ab; }\n  button { padding: 9px 18px; border: 0; border-radius: 8px; background: #4c7df0; color: #fff;\n           font: inherit; font-weight: 600; cursor: pointer; }\n  button:hover { background: #5b8af5; }\n  button:disabled { background: #3a4a6b; cursor: default; }\n  .check { display: flex; align-items: center; gap: 8px; margin-top: 16px; cursor: pointer; }\n  .check input { accent-color: #4c7df0; width: 15px; height: 15px; }\n  .hint { margin: 18px 0 0; color: #7c828d; font-size: 12px; }\n  code { color: #c7ccd6; }\n  .msg { margin-top: 10px; min-height: 20px; color: #9aa0ab; }\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n  <h1>WL桌面控制台</h1>\n  <p class=\"sub\">Halcyon —— WhaleLife 的桌面窗口。对话、模型服务、插件管理、人格与记忆都在里面。</p>\n  <div class=\"card\">\n    <div class=\"row\"><span class=\"label\">桌面端状态</span><span id=\"status\" class=\"off\">…</span></div>\n    <button id=\"launch\">启动桌面端</button>\n    <label class=\"check\"><input type=\"checkbox\" id=\"auto\"> 启动 WhaleLife 时自动打开桌面端</label>\n    <div class=\"msg\" id=\"msg\"></div>\n  </div>\n  <p class=\"hint\">桌面端程序在 <code>plugins/whalelife-console/desktop/Halcyon.exe</code>，也可以用文件管理器直接双击它。</p>\n</div>\n<script>\n(function () {\n  var base = '/plugins/whalelife-console';\n  var statusEl = document.getElementById('status');\n  var autoEl = document.getElementById('auto');\n  var msgEl = document.getElementById('msg');\n  var btn = document.getElementById('launch');\n\n  function setStatus(on) {\n    statusEl.textContent = on ? '正在运行' : '未运行';\n    statusEl.className = on ? 'on' : 'off';\n  }\n\n  function refresh() {\n    fetch(base + '/api/desktop-status').then(function (r) { return r.json(); })\n      .then(function (j) { setStatus(!!j.running); }).catch(function () {});\n    fetch(base + '/api/desktop-startup').then(function (r) { return r.json(); })\n      .then(function (j) { autoEl.checked = !!j.openDesktopOnStart; }).catch(function () {});\n  }\n\n  btn.onclick = function () {\n    btn.disabled = true;\n    msgEl.textContent = '';\n    fetch(base + '/api/desktop-launch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })\n      .then(function (r) { return r.json(); })\n      .then(function (j) {\n        if (j.error) { msgEl.textContent = j.error; return; }\n        msgEl.textContent = j.started ? '已启动，窗口马上就出来了。' : '已经在运行了。';\n        setStatus(true);\n      })\n      .catch(function () { msgEl.textContent = '启动失败，看一下 WhaleLife 的终端。'; })\n      .finally(function () { setTimeout(function () { btn.disabled = false; }, 600); });\n  };\n\n  autoEl.onchange = function () {\n    fetch(base + '/api/desktop-startup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ openDesktopOnStart: autoEl.checked }) })\n      .then(function (r) { return r.json(); })\n      .then(function (j) { if (j.error) msgEl.textContent = j.error; })\n      .catch(function () {});\n  };\n\n  refresh();\n})();\n</script>\n</body>\n</html>\n";
+  ctx.web.page(`${PREFIX}/settings`, async (_req: any, res: any) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(HALCYON_SETTINGS_PAGE);
+  }, { title: 'WL桌面控制台', settings: true });
 
   // 服务就绪后，按设置决定是否启动 Halcyon 桌面端
   ctx.on('whalelife/ready', () => { void maybeOpenDesktopOnStart(); });
