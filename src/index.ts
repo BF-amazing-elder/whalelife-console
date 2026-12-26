@@ -3,7 +3,7 @@ import type { Context } from 'whalelife';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, mkdir, writeFile } from 'node:fs/promises';
+import { readFile, mkdir, writeFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -31,9 +31,118 @@ export async function apply(ctx: Context) {
   const runs = new Map<string, AbortController>();
   // 正在生成的半截文字：onChunk 一段段攒起来，/api/messages 带出去给桌面端做打字效果
   const live = new Map<string, string>();
+  // 本回合工具调用前已流出来、但主干不会落盘的中间轮正文段（interim_parts）：
+  // 每段记录首 chunk 时间 start 与清屏时间 end，按起始时间戳交给桌面端混排在对应工具步骤之前，不合并进最终回复 text。
+  type InterimSeg = { text: string; start: number; end: number };
+  const liveInterim = new Map<string, InterimSeg[]>();
+  const liveInterimParts = (sid: string): Array<{ text: string; ts: string }> | undefined => {
+    const arr = liveInterim.get(sid);
+    if (!arr || !arr.length) return undefined;
+    return arr.map((x) => ({ text: x.text, ts: new Date(x.start).toISOString() }));
+  };
+  // 本轮运行信息（执行档案定位 + 流式时间戳），用来给桌面端合成 DSH 式动态状态行（等待模型响应/正在读取任务输出…）
+  type LiveRun = {
+    startedAt: number;
+    firstChunkAt?: number;
+    lastChunkAt?: number;
+    chunks?: Array<{ text: string; at: number }>;
+    archive?: { path: string; size: number; rows: any[] };
+  };
+  const liveRuns = new Map<string, LiveRun>();
+  const execRoot = join(pluginDir, '..', '..', 'logs', 'executions');
   // 正在思考的正文：主干 onReasoning 增量只在内存里攒，回合结束存进插件自己的 data/reasoning.json
   // （不进 WL 会话事件、消息或记忆；只为桌面端「深度思考中」可展开查看）
-  const reasoningLive = new Map<string, { text: string; start: number }>();
+  // segs：按模型调用轮次切分的思考段（每次工具调用结束、主干进入下一轮 llm.chat 时开启新段）；
+  // needBreak 由主干 tool/called 事件置位，steerBreak 由插话置位用于「无工具直接续跑」时按停顿切分
+  type ReasonSeg = { text: string; start: number; end: number; round?: number };
+  type LiveReason = { text: string; start: number; segs: ReasonSeg[]; needBreak: boolean; steerBreak: boolean; lastChunkAt: number };
+  const reasoningLive = new Map<string, LiveReason>();
+  // 临时工具仅内存展示信息（主干补丁 21 在 tool/called 事件里附带 display：参数 + 结果）：
+  // 只存在插件进程内存里，不落盘；WL 重启后旧回合退回只剩回执。按临时 id 与档案 call 前缀各存一份方便查。
+  const transientDisplay = new Map<string, { args: string; output: string; detail: string }>();
+  const liveReasonParts = (rl: LiveReason | undefined) =>
+    rl && rl.segs.length ? rl.segs.filter((s) => s.text.trim()).map((s) => ({ text: s.text, ts: new Date(s.start).toISOString() })) : undefined;
+  // 这一轮正文（回复）是从什么时候开始流出来的：给桌面端排序用，保证实时态与落盘后消息位置一致
+  type ReplyStart = { session: string; at: number; end: number };
+  const replyStarts: ReplyStart[] = [];
+  const replyStartFile = join(pluginDir, 'data', 'reply-start.json');
+  const loadReplyStarts = async () => {
+    try {
+      const arr = JSON.parse(await readFile(replyStartFile, 'utf8'));
+      if (Array.isArray(arr)) for (const x of arr) if (x && typeof x.session === 'string' && Number.isFinite(x.at) && Number.isFinite(x.end)) {
+        if (!replyStarts.some((r) => r.session === x.session && r.at === x.at)) replyStarts.push(x);
+      }
+    } catch { /* 没有记录文件就从空开始 */ }
+  };
+  const saveReplyStart = (rec: ReplyStart) => {
+    replyStarts.push(rec);
+    while (replyStarts.length > 300) replyStarts.shift();
+    void mkdir(dataDir, { recursive: true }).then(() => writeFile(replyStartFile, JSON.stringify(replyStarts), 'utf8')).catch(() => {});
+  };
+  const replyStartOf = (sessionId: string, evTs: string): string => {
+    const t = Date.parse(evTs || '');
+    if (!Number.isFinite(t)) return '';
+    let best: ReplyStart | null = null;
+    for (const r of replyStarts) {
+      if (r.session !== sessionId) continue;
+      const d = Math.abs(r.end - t);
+      if (d > 8000) continue;
+      if (!best || d < Math.abs(best.end - t)) best = r;
+    }
+    return best ? new Date(best.at).toISOString() : '';
+  };
+  // 正文换轮/被丢弃时清掉半截文字并重置起始时间（落盘只保留最终回复，实时态也只在最后一轮显示）
+  const resetLiveText = (sessionId: string) => {
+    live.set(sessionId, '');
+    const ri = liveRuns.get(sessionId);
+    if (ri) { ri.firstChunkAt = undefined; ri.lastChunkAt = undefined; ri.chunks = []; }
+  };
+  const liveReplyTs = (sid: string): string => {
+    const ri = liveRuns.get(sid);
+    return ri && ri.firstChunkAt ? new Date(ri.firstChunkAt).toISOString() : '';
+  };
+  // 主干每次工具调用完成都会发 tool/called（runtime.events）：用它把同回合内多次 llm.chat 的思考流切段，无需改主干。
+  // 注意不能跳过 transient 工具（surf_search / surf_read 等都是 transient）：带 tool_calls 的那一轮可能先流出过
+  // 一段被主干丢弃的正文，不 reset 会让 firstChunkAt 停在那段上，落盘的 reply_ts 提前，后续工具步骤就排到回复下面。
+  ctx.on('tool/called', (ev: any) => {
+    try {
+      const did = ev && ev.id ? String(ev.id) : '';
+      if (did && ev.display && typeof ev.display === 'object') {
+        const dd = ev.display as any;
+        const argsText = dd.args !== undefined ? formatArgs(dd.args) : '';
+        const outText = dd.content !== undefined ? formatDisplayContent(dd.content) : '';
+        if (argsText || outText) {
+          const rec = { args: argsText, output: outText, detail: detailOf(dd.args) };
+          transientDisplay.set(did, rec);
+          // 执行档案里的 call 是 sha256(callId) 前 24 位，临时事件 id 是 temporary_<64位>，用前缀对齐
+          if (did.startsWith('temporary_') && did.length > 34) transientDisplay.set(did.slice(10, 34), rec);
+          while (transientDisplay.size > 600) {
+            const k = transientDisplay.keys().next().value;
+            if (k === undefined) break;
+            transientDisplay.delete(k);
+          }
+        }
+      }
+      const sid = ev && ev.session ? String(ev.session) : '';
+      if (!sid) return;
+      const r = reasoningLive.get(sid);
+      if (r) r.needBreak = true;
+      if (live.has(sid)) {
+        const cur = (live.get(sid) || '').trim();
+        if (cur) {
+          // 工具调用前的这段正文主干不会落盘，先存进插件自己的过程段存档，并记入本回合运行中的 interim_parts
+          const now = Date.now();
+          const ri = liveRuns.get(sid);
+          const start = ri?.firstChunkAt || now;
+          saveInterim({ session: sid, start, end: now, text: cur });
+          const list = liveInterim.get(sid) || [];
+          list.push({ text: cur, start, end: now });
+          liveInterim.set(sid, list);
+        }
+        resetLiveText(sid);
+      }
+    } catch { /* 事件监听异常不影响会话 */ }
+  });
   const lastError = new Map<string, string>();
   // 本轮还在跑时又来的句子：排着，等这一轮收尾就依次发出去
   type QueueItem = { id: string; text: string; images: any[] };
@@ -44,19 +153,45 @@ export async function apply(ctx: Context) {
     queued.set(sessionId, q);
     return q.length;
   };
-  // 补丁 14 能力探测：主干插件 SessionAPI 是否有 steer（运行中中途插话，不中断模型）
-  const canSteer = typeof (ctx.sessions as any).steer === 'function';
-
-  // 图片消息：走主干已有的渠道图片入口（ctx.channels.register 的 handle.receive 支持 images 图片块），
-  // 不改主干；把 peer 绑定到当前会话，模型就能像收到渠道图片一样直接看图。
+  // 插件只走一条路：0.1.35 渠道层原生能力，不依赖任何主干补丁。
+  // openTurn 带图、ChannelTurn.append 运行中插话、receiveReplyReasoning 回传最终思考正文。
   let chanHandle: any = null;
-  const getChan = () => {
+  const getChannel = () => {
     if (chanHandle) return chanHandle;
     const chans = (ctx as any).channels;
-    if (!chans || typeof chans.register !== 'function') throw new Error('当前主干不支持渠道接口，无法发送图片');
-    chanHandle = chans.register({ id: 'halcyon-local', name: 'Halcyon', account: 'local', personaMode: 'active', send: async () => {} });
+    if (!chans || typeof chans.register !== 'function') throw new Error('当前主干不支持渠道接口');
+    chanHandle = chans.register({
+      id: 'halcyon-local', name: 'Halcyon', account: 'local', personaMode: 'active',
+      receiveReplyReasoning: true, send: async () => {},
+    });
     return chanHandle;
   };
+  // 运行中的回合：sessionId → Promise<ChannelTurn>（含 bind + openTurn），插话直接 append
+  const channelTurns = new Map<string, Promise<any>>();
+  const canSteer = true;
+  // 渠道路径没有流式思考回调，回合结束后从会话记忆补一次最终思考正文（0.1.35 receiveReplyReasoning）
+  const pullFinalReasoning = async (sessionId: string, startedAt: number) => {
+    try {
+      const evs = await ctx.memory.readSession(sessionId, 12) as any[];
+      const now = Date.now();
+      let text = '';
+      for (const ev of evs || []) {
+        const ts = Date.parse(ev?.ts || '');
+        if (ev?.role === 'assistant' && (!Number.isNaN(ts) ? ts >= startedAt - 2000 : true) &&
+          typeof ev.reasoning_content === 'string' && ev.reasoning_content.trim()) {
+          text = ev.reasoning_content.trim();
+          break;
+        }
+      }
+      if (!text) return;
+      const rl = reasoningLive.get(sessionId);
+      if (rl && !rl.text.trim()) {
+        rl.text = text;
+        rl.segs.push({ text, start: now, end: now });
+      }
+    } catch { /* 补读思考正文失败不影响主流程 */ }
+  };
+
   const MAX_IMAGES = 16, MAX_IMG_BYTES = 4 * 1024 * 1024, MAX_TOTAL_BYTES = 16 * 1024 * 1024;
   const parseImages = (raw: any) => {
     if (raw === undefined || raw === null) return [];
@@ -81,8 +216,82 @@ export async function apply(ctx: Context) {
     return out;
   };
 
-  type ReasonRec = { session: string; start: number; end: number; ms: number; text: string };
+  type ReasonRec = { session: string; start: number; end: number; ms: number; text: string; parts?: { text: string; start: number; end: number }[] };
   const dataDir = join(pluginDir, 'data');
+  // ===== Halcyon 带图消息的图片存档 =====
+  // 主干渠道层不保存渠道图片（只留指纹），桌面端原本只靠本地回显认领刚发出的图，重启 / 切会话后历史里的图就没了。
+  // 插件在 /api/send 收到图时按 messageId 存到 data/halcyon-images/，/api/messages 给用户事件带上 images 元数据，
+  // 桌面端再按 id 从 /api/image 取回（只存用户自己通过 Halcyon 发过的图）。
+  const imgDir = join(dataDir, 'halcyon-images');
+  const imgIndexFile = join(imgDir, 'index.json');
+  type ImgMeta = { mime: string; ext: string };
+  let imgIndex: Record<string, ImgMeta[]> | null = null;
+  let imgIndexLoading: Promise<Record<string, ImgMeta[]>> | null = null;
+  const imgExt = (mime: string) => mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : 'png';
+  const loadImgIndex = async (): Promise<Record<string, ImgMeta[]>> => {
+    if (imgIndex) return imgIndex;
+    if (!imgIndexLoading) {
+      imgIndexLoading = (async () => {
+        const out: Record<string, ImgMeta[]> = {};
+        try {
+          const raw = JSON.parse(await readFile(imgIndexFile, 'utf8'));
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            for (const [k, v] of Object.entries(raw)) {
+              if (!/^[A-Za-z0-9_-]+$/.test(k) || !Array.isArray(v)) continue;
+              const arr: ImgMeta[] = [];
+              for (const x of v as any[]) {
+                const mime = x && typeof x.mime === 'string' ? x.mime : '';
+                if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp') continue;
+                arr.push({ mime, ext: imgExt(mime) });
+              }
+              if (arr.length) out[k] = arr;
+            }
+          }
+        } catch { /* 没有索引文件就从空开始 */ }
+        imgIndex = out;
+        return out;
+      })();
+    }
+    return imgIndexLoading;
+  };
+  const saveImages = async (messageId: string, pics: any[]) => {
+    try {
+      const dir = join(imgDir, messageId);
+      await mkdir(dir, { recursive: true });
+      const metas: ImgMeta[] = [];
+      for (let i = 0; i < pics.length; i++) {
+        const mime = String(pics[i]?.mimeType || '');
+        const buf = pics[i]?.data;
+        if (!buf || !buf.length) continue;
+        const ext = imgExt(mime);
+        await writeFile(join(dir, i + '.' + ext), buf);
+        metas.push({ mime, ext });
+      }
+      if (!metas.length) return;
+      const idx = await loadImgIndex();
+      idx[messageId] = metas;
+      const keys = Object.keys(idx);
+      if (keys.length > 300) {
+        keys.sort();
+        for (const k of keys.slice(0, keys.length - 300)) delete idx[k];
+      }
+      await writeFile(imgIndexFile, JSON.stringify(idx), 'utf8');
+    } catch { /* 图片存档失败不影响发送 */ }
+  };
+  const attachImages = async (rows: any[]) => {
+    try {
+      const idx = await loadImgIndex();
+      if (!Object.keys(idx).length) return rows;
+      return rows.map((r) => {
+        if (!r || r.role !== 'user') return r;
+        const mid = typeof r.external_message_id === 'string' ? r.external_message_id : '';
+        const metas = mid ? idx[mid] : null;
+        if (!metas || !metas.length) return r;
+        return { ...r, images: metas.map((m, i) => ({ i, mime: m.mime })) };
+      });
+    } catch { return rows; }
+  };
+  void loadReplyStarts();
   const reasoningFile = join(dataDir, 'reasoning.json');
   let reasonStore: ReasonRec[] | null = null;
   let reasonWriting: Promise<void> = Promise.resolve();
@@ -106,6 +315,31 @@ export async function apply(ctx: Context) {
   };
 
   // 会话列表：除了 id/name，再补上标题、来源（QQ/网页等）、最后一条消息摘要，方便桌面端切换查看别的前端产生的历史
+  // 工具前过程正文段存档（与 reasoning.json 同样思路）：只写插件自己的 data/interim-texts.json，
+  // 不进 WL 会话事件/记忆/模型上下文，重启 WL 或重开 Halcyon 后仍能按原时间位置挂回。
+  type InterimRec = { session: string; start: number; end: number; text: string };
+  const interimFile = join(dataDir, 'interim-texts.json');
+  let interimStore: InterimRec[] | null = null;
+  let interimWriting: Promise<void> = Promise.resolve();
+  const loadInterim = async (): Promise<InterimRec[]> => {
+    if (interimStore) return interimStore;
+    try {
+      const arr = JSON.parse(await readFile(interimFile, 'utf8'));
+      interimStore = Array.isArray(arr) ? arr.filter((x: any) => x && typeof x.session === 'string' && typeof x.text === 'string') : [];
+    } catch { interimStore = []; }
+    return interimStore;
+  };
+  const saveInterim = (rec: InterimRec) => {
+    interimWriting = interimWriting.then(async () => {
+      const list = await loadInterim();
+      list.push(rec);
+      while (list.length > 400) list.shift();
+      await mkdir(dataDir, { recursive: true });
+      await writeFile(interimFile, JSON.stringify(list), 'utf8');
+    }).catch(() => {});
+    return interimWriting;
+  };
+
   const sessionInfo = async (s: any) => {
     const id = String(s?.id || '');
     let title = (typeof s?.name === 'string' && s.name.trim() && s.name.trim() !== id) ? s.name.trim() : '';
@@ -264,18 +498,104 @@ export async function apply(ctx: Context) {
   };
 
   // 工具步骤：从会话事件里提炼出“这一轮做了哪些动作、各花了多久”，给桌面端做 DSH 式「思考过程」折叠块
-  // 参数摘要：把工具入参里最有信息量的一项提出来，给桌面端行动列表做一行说明
+  // 参数摘要：按 DSH liveToolDetail 的字段优先级取最有信息量的一项（title/description/task/command…），
+  // 给过程组标题与步骤行做一行说明；找不到就返回空串（步骤行只显示工具名）
+  const LIVE_DETAIL_KEYS = [
+    'title', 'description', 'objective', 'task', 'task_name', 'name', 'question', 'questions', 'prompt', 'message',
+    'command', 'cmd', 'queries', 'query', 'pattern', 'url', 'uri', 'file_path', 'path', 'target', 'action', 'status',
+    'file', 'keyword', 'text', 'code', 'input',
+  ];
+  const normText = (s: any, max = 160) => {
+    let t = String(s ?? '').replace(/\s+/g, ' ').trim();
+    if (t.length > max) t = t.slice(0, max - 1).trimEnd() + '…';
+    return t;
+  };
   const detailOf = (args: any) => {
-    let text = '';
     let o = args;
-    if (typeof args === 'string') { try { o = JSON.parse(args); } catch { text = args; o = null; } }
+    if (typeof args === 'string') { try { o = JSON.parse(args); } catch { return normText(args, 120); } }
     if (o && typeof o === 'object' && !Array.isArray(o)) {
-      const pick = ['command', 'cmd', 'path', 'file', 'url', 'query', 'keyword', 'title', 'name', 'text', 'message', 'target', 'code', 'input', 'prompt'];
-      for (const k of pick) if (typeof o[k] === 'string' && o[k].trim()) { text = o[k]; break; }
-      if (!text) for (const k of Object.keys(o)) if (typeof o[k] === 'string' && o[k].trim()) { text = o[k]; break; }
-      if (!text && Array.isArray(o.args)) text = o.args.filter((x: any) => typeof x === 'string').join(' ');
+      for (const k of LIVE_DETAIL_KEYS) {
+        if (!(k in o)) continue;
+        const v = o[k];
+        let text = '';
+        if (typeof v === 'string') text = v;
+        else if (Array.isArray(v)) {
+          if (k === 'questions') {
+            for (const item of v) {
+              if (item && typeof item === 'object' && typeof item.question === 'string' && item.question.trim()) { text = item.question; break; }
+            }
+          } else if (v.every((x: any) => typeof x === 'string')) text = v.join(', ');
+        }
+        const d = normText(text, 120);
+        if (d) return d;
+      }
+      if (Array.isArray(o.args)) return normText(o.args.filter((x: any) => typeof x === 'string').join(' '), 120);
     }
-    return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 72);
+    return '';
+  };
+  // 工具入参 / 输出转成展开详情里的可读文本（限长，避免把整份日志塞进接口响应）
+  const truncText = (s: string, max: number) => s.length > max ? s.slice(0, max) + '\n…（已截断）' : s;
+  const safeJson = (v: any) => { try { return JSON.stringify(v); } catch { return String(v); } };
+  const formatArgs = (args: any): string => {
+    let o = args;
+    if (typeof args === 'string') { try { o = JSON.parse(args); } catch { return truncText(args, 1200); } }
+    if (o === null || o === undefined) return '';
+    if (typeof o !== 'object') return truncText(String(o), 1200);
+    if (Array.isArray(o)) return truncText(JSON.stringify(o, null, 2), 1400);
+    const lines: string[] = [];
+    for (const [k, v] of Object.entries(o)) {
+      lines.push(k + ': ' + (typeof v === 'string' ? v : safeJson(v)));
+    }
+    return truncText(lines.join('\n'), 1600);
+  };
+  const formatResult = (result: any): string => {
+    if (result === null || result === undefined) return '';
+    if (typeof result === 'string') return truncText(result, 2000);
+    if (typeof result !== 'object') return truncText(String(result), 2000);
+    const r: any = result;
+    const parts: string[] = [];
+    const meta: string[] = [];
+    if (typeof r.exitCode === 'number') meta.push('exit ' + r.exitCode);
+    if (typeof r.status === 'string') meta.push('状态 ' + r.status);
+    if (r.ok === false && typeof r.error === 'string' && !r.stdout && !r.stderr) meta.push(r.error);
+    if (meta.length) parts.push(meta.join(' · '));
+    if (typeof r.stdout === 'string' && r.stdout.trim()) parts.push('stdout:\n' + r.stdout.trim());
+    if (typeof r.stderr === 'string' && r.stderr.trim()) parts.push('stderr:\n' + r.stderr.trim());
+    if (!parts.length) {
+      for (const k of ['content', 'text', 'message', 'output', 'result', 'error']) {
+        const v = r[k];
+        if (typeof v === 'string' && v.trim()) { parts.push(v.trim()); break; }
+        if (v && typeof v === 'object') { parts.push(safeJson(v)); break; }
+      }
+    }
+    if (!parts.length) parts.push(safeJson(r));
+    return truncText(parts.join('\n\n'), 2200);
+  };
+  // 临时工具的结果只在内存里给展示：surf 的 OperationResult<SearchData|PageData> 转成人能看的一小段
+  const formatDisplayContent = (value: any): string => {
+    try {
+      if (value === null || value === undefined) return '';
+      if (Array.isArray(value) && value.some((p: any) => p && p.type === 'image')) return '（临时图片结果，不保存原文）';
+      let o: any = value;
+      if (typeof value === 'string') { try { o = JSON.parse(value); } catch { return truncText(value, 1200); } }
+      if (o && typeof o === 'object' && typeof o.status === 'string' && Object.prototype.hasOwnProperty.call(o, 'data')) {
+        if (o.status !== 'ok') return '状态 ' + o.status + (o.error ? ' · ' + safeJson(o.error) : '');
+        const d = o.data;
+        if (d && typeof d === 'object' && Array.isArray(d.results)) {
+          const lines = d.results.slice(0, 6).map((r: any) => '- ' + String(r.title || '').trim() +
+            (r.url ? '\n  ' + r.url : '') +
+            (r.snippet ? '\n  ' + String(r.snippet).replace(/\s+/g, ' ').trim().slice(0, 160) : ''));
+          return truncText(lines.join('\n'), 1500);
+        }
+        if (d && typeof d === 'object' && (typeof d.title === 'string' || typeof d.text === 'string')) {
+          const head = (d.title ? String(d.title) + '\n' : '') + (d.url ? String(d.url) + '\n' : '') +
+            String(d.text || '').replace(/\s+/g, ' ').trim();
+          return truncText(head, 1200);
+        }
+        return truncText(typeof d === 'string' ? d : JSON.stringify(d, null, 2), 1200);
+      }
+      return truncText(typeof o === 'string' ? o : JSON.stringify(o, null, 2), 1200);
+    } catch { return ''; }
   };
 
   // 工具名 → 人话动作（桌面端行动列表直接展示，看不懂工具 id 也能知道在做什么）
@@ -290,7 +610,7 @@ export async function apply(ctx: Context) {
     studio_recommend: '推荐模型', studio_status: '查看画室状态', studio_workflow: '编辑工作流',
     draw_task: '生成图片', draw: '生成图片', draw_batch: '批量生成图片', vision_view: '读取图片', vision_status: '查看视觉状态',
     media_understand: '理解图片内容', autonomy_finish: '结束自主任务', autonomy_intents: '整理待办', autonomy_schedule: '安排日程',
-    recall_day: '回忆当天', edit_facts: '整理记忆',
+    recall_day: '回忆当天', edit_facts: '整理记忆', inspect_execution: '读取任务输出',
   };
   const labelOf = (name: string) => {
     const n = String(name || '').toLowerCase();
@@ -334,7 +654,17 @@ export async function apply(ctx: Context) {
     else if (typeof ev.elapsedMs === 'number') ms = ev.elapsedMs;
     const action = ev.origin && typeof ev.origin === 'object' ? String(ev.origin.action || ev.origin.platform || '') : '';
     const nm = String(ev.name || 'tool');
-    return { name: nm, label: labelOf(nm), category: categoryOf(nm), ok: ev.ok !== false, ms: Math.max(0, Math.round(ms)), detail: detailOf(ev.args), action };
+    const ts = typeof ev.ts === 'string' ? ev.ts : '';
+    const disp = ev && ev.id ? transientDisplay.get(String(ev.id)) : undefined;
+    const argsSrc = disp && disp.args ? disp.args : ev.args;
+    return {
+      id: ev.id ? String(ev.id) : (nm + '|' + ts),
+      name: nm, label: labelOf(nm), category: categoryOf(nm), ok: ev.ok !== false,
+      status: ev.ok !== false ? 'ok' : 'fail',
+      ms: Math.max(0, Math.round(ms)), detail: (disp && disp.detail) || detailOf(argsSrc), action, ts,
+      args: disp && disp.args ? disp.args : formatArgs(ev.args),
+      output: disp && disp.output ? disp.output : formatResult(ev.result),
+    };
   };
 
   // 给某个会话的事件附上 trace（耗时 + 行动步骤）和思考正文（从插件自己的 reasoning.json 按时间就近匹配）
@@ -344,7 +674,25 @@ export async function apply(ctx: Context) {
     const o = ev && ev.origin && typeof ev.origin === 'object' ? ev.origin : null;
     return o && o.plugin ? String(o.plugin) : '';
   };
-  const decorate = (sessionId: string, events: any[], reasons: ReasonRec[], usedReasons: Set<number>) => {
+  const decorate = (sessionId: string, events: any[], reasons: ReasonRec[], usedReasons: Set<number>, interims: InterimRec[], usedInterim: Set<number>) => {
+    // 取本回合内（用户提问到本条回复落盘之间）未被消费的中间轮正文段，按首 chunk 时间升序返回
+    const pickInterim = (turnStartTs: string | null, replyTs: string): Array<{ text: string; ts: string }> | undefined => {
+      const t = Date.parse(replyTs || '');
+      if (!Number.isFinite(t)) return undefined;
+      const startFloor = turnStartTs && Number.isFinite(Date.parse(turnStartTs)) ? Date.parse(turnStartTs) - 5000 : t - 120000;
+      const hit: InterimRec[] = [];
+      for (let i = 0; i < interims.length; i++) {
+        if (usedInterim.has(i)) continue;
+        const r = interims[i];
+        if (r.session !== sessionId) continue;
+        if (r.end > t + 2000 || r.start < startFloor || r.end < startFloor) continue;
+        usedInterim.add(i);
+        hit.push(r);
+      }
+      if (!hit.length) return undefined;
+      hit.sort((a, b) => a.start - b.start);
+      return hit.map((r) => ({ text: r.text.trim(), ts: new Date(r.start).toISOString() }));
+    };
     let turnStart: string | null = null;
     let steps: any[] = [];
     let liveSteps: any[] = [];
@@ -368,20 +716,275 @@ export async function apply(ctx: Context) {
     };
     const rows = events.map((ev) => {
       if (!ev || typeof ev !== 'object') return ev;
-      if (ev.role === 'user') { turnStart = ev.ts || null; liveStart = ev.ts || null; steps = []; liveSteps = []; return ev; }
+      if (ev.role === 'user') {
+        // 插话行（TurnInput 补充落盘时 external_message_id 带 steer_ 前缀）属于当前轮次：
+        // 打上 steered 标记交给前端按时间位置展示，绝不重置 steps / liveSteps / 计时起点
+        if (typeof ev.external_message_id === 'string' && ev.external_message_id.indexOf('steer_') === 0) {
+          return { ...ev, steered: true };
+        }
+        turnStart = ev.ts || null; liveStart = ev.ts || null; steps = []; liveSteps = []; return ev;
+      }
       if (ev.type === 'tool') { const st = toolStep(ev); if (st) { steps.push(st); liveSteps.push(st); } return ev; }
       if (ev.role === 'assistant') {
         const src = originPlugin(ev);
         const fromWebui = !src || src === 'webui' || src === 'whalelife-console';
         const diff = fromWebui && turnStart && ev.ts ? Date.parse(ev.ts) - Date.parse(turnStart) : 0;
         const trace = { ms: Number.isFinite(diff) && diff > 0 ? diff : 0, steps: fromWebui ? steps : [] };
+        // 在 turnStart 被本条回复覆盖前取本回合起点，匹配本回合的过程正文段
+        const interimParts = fromWebui ? pickInterim(turnStart, ev.ts || '') : undefined;
         turnStart = ev.ts || turnStart; steps = []; liveSteps = [];
         const rr = fromWebui ? pickReason(ev.ts || '') : null;
-        return { ...ev, trace, ...(rr ? { reasoning: rr.text, reasoning_ms: rr.ms } : {}) };
+        // reasoning_parts 里每项 ts 为该思考段第一个增量的时间（ISO），供前端与工具步骤/插话按发生先后混排
+        const rparts = rr && Array.isArray(rr.parts) && rr.parts.length
+          ? rr.parts.map((p) => ({ text: p.text, ts: new Date(p.start).toISOString() }))
+          : undefined;
+        // 这条回复的文字是从什么时候开始流出来的（实时态与落盘后共用同一个排序键，消息位置不跳）
+        const replyTs = fromWebui ? replyStartOf(sessionId, ev.ts || '') : '';
+        return { ...ev, trace, ...(interimParts ? { interim_parts: interimParts } : {}), ...(replyTs ? { reply_ts: replyTs } : {}), ...(rr ? { reasoning: rr.text, reasoning_ms: rr.ms, ...(rparts ? { reasoning_parts: rparts } : {}) } : {}) };
       }
       return ev;
     });
     return { rows, liveSteps, liveStart };
+  };
+
+  // ===== DSH 式动态状态行：从本轮执行档案（logs/executions/<session>/*.jsonl）实时读阶段 =====
+  // 主干每轮写 model_start / model_result，每次工具写 tool_start / tool_result（含参数与结果）；
+  // 插件只读这份档案就能知道「等待模型响应 / 准备调用工具 / 正在运行命令 / 正在读取任务输出」等阶段，
+  // 再结合 onReasoning / onChunk 的流式状态，把当前动作与任务标题（命令/描述等）带给桌面端。
+  const runIdTs = (name: string): number => {
+    const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{3})_/.exec(name);
+    if (!m) return NaN;
+    return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +m[7]);
+  };
+  const readLiveArchive = async (sessionId: string, info: LiveRun): Promise<any[]> => {
+    try {
+      if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return [];
+      const dir = join(execRoot, sessionId);
+      const names = (await readdir(dir)).filter((n) => n.endsWith('.jsonl')).sort();
+      let file = '';
+      for (let i = names.length - 1; i >= 0; i--) {
+        const ts = runIdTs(names[i]);
+        if (!Number.isFinite(ts)) continue;
+        if (ts > info.startedAt + 5000) continue;
+        if (ts >= info.startedAt - 500) { file = names[i]; break; }
+        break; // 文件名按时间排序，更早的都不属于本轮
+      }
+      if (!file) return [];
+      const path = join(dir, file);
+      const st = await stat(path);
+      if (info.archive && info.archive.path === path && info.archive.size === st.size) return info.archive.rows;
+      const raw = await readFile(path, 'utf8');
+      const rows: any[] = [];
+      for (const line of raw.split('\n')) {
+        if (!line.trim()) continue;
+        try { rows.push(JSON.parse(line)); } catch { /* 末行可能尚未写完 */ }
+      }
+      info.archive = { path, size: st.size, rows };
+      return rows;
+    } catch { return info.archive ? info.archive.rows : []; }
+  };
+  const summarizeArchive = (rows: any[]) => {
+    let round = 0, startedAt = 0, finished = false;
+    let seenModel = false, sinceModelHasTool = false, noToolRetryAt = 0;
+    let lastRow: any = null;
+    let lastModelResult: any = null;
+    const tools: any[] = [];
+    const byCall = new Map<string, any>();
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      lastRow = row;
+      const d = row.data && typeof row.data === 'object' ? row.data : {};
+      const tsMs = typeof row.ts === 'string' ? Date.parse(row.ts) : NaN;
+      if (row.kind === 'start') startedAt = Number.isFinite(tsMs) ? tsMs : 0;
+      else if (row.kind === 'model_start') {
+        if (seenModel && !sinceModelHasTool && Number.isFinite(tsMs)) noToolRetryAt = tsMs;
+        seenModel = true;
+        sinceModelHasTool = false;
+        round = Number(d.round) || round + 1;
+      }
+      else if (row.kind === 'model_result') {
+        lastModelResult = { round: d.round, elapsed: Number(d.elapsed_ms) || 0, toolCalls: Number(d.tool_calls) || 0, finalReply: d.final_reply === true, ts: row.ts };
+      } else if (row.kind === 'tool_start') {
+        sinceModelHasTool = true;
+        const name = String(d.tool || 'tool');
+        const origin = d.origin && typeof d.origin === 'object' ? d.origin : {};
+        const rawArgs = typeof d.arguments === 'string' && /^临时参数/.test(d.arguments) ? null : d.arguments;
+        const t = {
+          id: String(d.call || ('t' + tools.length)), name, round: d.round,
+          status: 'running', ok: true, ms: 0,
+          startedAt: Number.isFinite(tsMs) ? tsMs : Date.now(),
+          ts: typeof row.ts === 'string' ? row.ts : '',
+          detail: detailOf(rawArgs),
+          argsText: formatArgs(rawArgs),
+          resultText: '',
+          action: String(origin.action || origin.platform || ''),
+        };
+        tools.push(t);
+        byCall.set(t.id, t);
+      } else if (row.kind === 'tool_result') {
+        const id = String(d.call || '');
+        let t = byCall.get(id);
+        if (!t) {
+          const name = String(d.tool || 'tool');
+          t = { id: id || ('t' + tools.length), name, round: d.round, status: 'ok', ok: true, ms: 0, startedAt: Number.isFinite(tsMs) ? tsMs : Date.now(), ts: '', detail: '', argsText: '', resultText: '', action: '' };
+          tools.push(t);
+          byCall.set(t.id, t);
+        }
+        t.ok = d.ok !== false;
+        t.status = t.ok ? 'ok' : (d.failure === 'cancelled' ? 'cancelled' : 'fail');
+        t.ms = Math.max(0, Number(d.elapsed_ms) || 0);
+        t.resultText = formatResult(d.result);
+      } else if (row.kind === 'finish') {
+        finished = true;
+      }
+    }
+    return { round, startedAt, finished, lastRow, lastModelResult, tools, noToolRetryAt };
+  };
+  const livePhrase = (name: string): string => {
+    const n = String(name || '').toLowerCase();
+    if (/job_output|read_job|task_output|read_output/.test(n)) return '正在读取任务输出';
+    if (TOOL_LABELS[n]) return '正在' + TOOL_LABELS[n];
+    switch (categoryOf(n)) {
+      case 'read': return '正在读取文件';
+      case 'readImage': return '正在读取图片';
+      case 'search': return '正在搜索代码';
+      case 'edit': return '正在编辑文件';
+      case 'write': return '正在写入文件';
+      case 'commands': return '正在运行命令';
+      case 'code': return '正在运行代码';
+      case 'webSearch': return '正在搜索网页';
+      case 'webFetch': return '正在访问网页';
+      case 'subagents': return '正在协调子智能体';
+      case 'plan': return '正在更新计划';
+      case 'questions': return '等待你的操作';
+      default: return '正在调用工具';
+    }
+  };
+  const reasoningDetail = (rl: LiveReason | undefined): string => {
+    if (!rl) return '';
+    const seg = rl.segs.length ? rl.segs[rl.segs.length - 1] : null;
+    const text = String((seg ? seg.text : rl.text) || '').replace(/\*\*/g, '');
+    const paras = text.split(/\r?\n[\t ]*\r?\n/);
+    for (let i = paras.length - 1; i >= 0; i--) {
+      const d = normText(paras[i], 160);
+      if (d) return d;
+    }
+    return '';
+  };
+  const lastLineOf = (s: string) => {
+    const lines = String(s || '').replace(/\r/g, '').split('\n').map((x) => x.trim()).filter(Boolean);
+    return lines.length ? normText(lines[lines.length - 1], 160) : '';
+  };
+  const buildLiveSteps = (archiveTools: any[], memSteps: any[]) => {
+    if (!archiveTools.length) return memSteps;
+    const out: any[] = [];
+    let mi = 0;
+    for (const t of archiveTools) {
+      let mem: any = null;
+      if (t.status !== 'running') {
+        for (let j = mi; j < memSteps.length; j++) {
+          if (memSteps[j] && memSteps[j].name === t.name) { mem = memSteps[j]; mi = j + 1; break; }
+        }
+      }
+      const running = t.status === 'running';
+      const disp = t.id ? transientDisplay.get(String(t.id)) : undefined;
+      out.push({
+        id: t.id, name: t.name, label: labelOf(t.name), category: categoryOf(t.name),
+        ok: t.status !== 'fail' && t.status !== 'cancelled', status: t.status,
+        ms: running ? Math.max(0, Date.now() - t.startedAt) : Math.max(0, Math.round(t.ms || 0)),
+        detail: (mem && mem.detail) || (disp && disp.detail) || t.detail || '',
+        action: t.action || (mem && mem.action) || '',
+        ts: t.ts || (mem && mem.ts) || '',
+        args: (mem && mem.args) || (disp && disp.args) || t.argsText || '',
+        output: (mem && mem.output) || (disp && disp.output) || t.resultText || '',
+      });
+    }
+    for (let j = mi; j < memSteps.length; j++) out.push(memSteps[j]);
+    return out;
+  };
+  const liveStatusFor = async (sessionId: string, memSteps: any[]): Promise<{ status: any | null; steps: any[] }> => {
+    if (!runs.has(sessionId)) return { status: null, steps: memSteps };
+    try {
+      const info = liveRuns.get(sessionId) || { startedAt: Date.now() };
+      const rows = await readLiveArchive(sessionId, info);
+      const sum = summarizeArchive(rows);
+      // 主干 tryFinish() 失败丢弃重说时渠道层没有 reset 回调；执行档案里连续两次 model_start 之间无 tool_start
+      // 即为无工具重说/重试，按新请求的时间戳滤掉作废正文，只留重说后的 chunk。
+      const riLive = liveRuns.get(sessionId);
+      if (riLive && sum.noToolRetryAt > 0) {
+        if (riLive.chunks && riLive.chunks.some((c) => c.at < sum.noToolRetryAt)) {
+          riLive.chunks = riLive.chunks.filter((c) => c.at >= sum.noToolRetryAt);
+          live.set(sessionId, riLive.chunks.map((c) => c.text).join(''));
+          riLive.firstChunkAt = riLive.chunks.length ? riLive.chunks[0].at : undefined;
+        }
+        // 同一轮被重说时，上一轮的思考段也作废；round 与执行档案一致，按当前轮保留
+        const rlLive = reasoningLive.get(sessionId);
+        if (rlLive && rlLive.segs.length && sum.round > 1) {
+          const kept = rlLive.segs.filter((seg) => seg.round === undefined || seg.round >= sum.round);
+          if (kept.length !== rlLive.segs.length) {
+            rlLive.segs = kept;
+            rlLive.text = kept.map((s) => s.text).join('\n\n');
+          }
+        }
+      }
+      const now = Date.now();
+      const rl = reasoningLive.get(sessionId);
+      const liveTxt = live.get(sessionId) || '';
+      const lastKind = sum.lastRow ? String(sum.lastRow.kind || '') : '';
+      const lastTs = sum.lastRow && typeof sum.lastRow.ts === 'string' && Number.isFinite(Date.parse(sum.lastRow.ts))
+        ? Date.parse(sum.lastRow.ts) : info.startedAt;
+      const running = sum.tools.find((t) => t.status === 'running');
+      const round = sum.round || 1;
+      let phase = 'waiting_model', label = '等待模型响应', detail = '', since = sum.startedAt || info.startedAt;
+      if (running) {
+        phase = 'tool'; label = livePhrase(running.name); detail = running.detail; since = running.startedAt;
+      } else if (lastKind === 'model_start' && liveTxt && info.lastChunkAt && info.lastChunkAt >= lastTs - 50) {
+        phase = 'replying'; label = '正在生成回复'; detail = lastLineOf(liveTxt); since = info.firstChunkAt || lastTs;
+      } else if (lastKind === 'model_start' && rl && rl.segs.length) {
+        const seg = rl.segs[rl.segs.length - 1];
+        if (seg.start >= lastTs - 50) {
+          phase = 'reasoning'; label = '正在分析请求'; detail = reasoningDetail(rl); since = seg.start;
+        }
+      } else if (lastKind === 'model_result' && sum.lastModelResult) {
+        if (sum.lastModelResult.toolCalls > 0) { phase = 'preparing'; label = '准备调用工具'; since = lastTs; }
+        else { phase = 'replying'; label = '正在生成回复'; detail = lastLineOf(liveTxt); since = lastTs; }
+      } else if (lastKind === 'tool_result') {
+        const lt = sum.tools.length ? sum.tools[sum.tools.length - 1] : null;
+        phase = 'reading_output'; label = '正在读取任务输出'; detail = lt ? (lt.detail || '') : ''; since = lastTs;
+      } else if (lastKind === 'finish') {
+        phase = 'done'; label = '已完成'; since = lastTs;
+      }
+      const steps = buildLiveSteps(sum.tools, memSteps);
+      if (phase === 'done') return { status: null, steps };
+      return {
+        status: { phase, label, detail, round, since: new Date(since).toISOString(), elapsedMs: Math.max(0, now - since) },
+        steps,
+      };
+    } catch {
+      return { status: null, steps: memSteps };
+    }
+  };
+
+  // 主干先把最终回复落盘，插件回合收尾（清 live、写 reply-start）在其后，中间有几百毫秒交接窗口。
+  // 窗口内若实时 live 与刚落盘的 assistant 文本完全一致，说明这段已落盘，不再作为实时正文重复下发，避免同屏两段相同回复。
+  const lastAssistantRow = (rows: any[]) => {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i];
+      if (r && r.role === 'assistant' && !r.steered) return r;
+    }
+    return null;
+  };
+  const dedupLiveParts = (sid: string, savedRow: any): { live: string; interim_parts?: Array<{ text: string; ts: string }> } => {
+    let liveTxt = live.get(sid) || '';
+    const savedText = savedRow && typeof savedRow.text === 'string' ? savedRow.text.trim() : '';
+    if (savedText && liveTxt.trim() && liveTxt.trim() === savedText) liveTxt = '';
+    let ip = liveInterimParts(sid);
+    if (ip && savedRow && Array.isArray(savedRow.interim_parts) && savedRow.interim_parts.length) {
+      const savedSet = new Set<string>(savedRow.interim_parts.map((x: any) => String(x && x.text || '').trim()));
+      const rest = ip.filter((x) => !savedSet.has(x.text.trim()));
+      ip = rest.length ? rest : undefined;
+    }
+    return { live: liveTxt, ...(ip ? { interim_parts: ip } : {}) };
   };
 
   const messages = async (url: URL) => {
@@ -390,6 +993,8 @@ export async function apply(ctx: Context) {
     const before = url.searchParams.get('before') || undefined;
     const reasons = await loadReasons();
     const usedReasons = new Set<number>();
+    const interims = await loadInterim();
+    const usedInterim = new Set<number>();
 
     // all=1：把所有会话（网页端、QQ、其他前端产生的）按时间顺序合并成一条时间线
     if (all) {
@@ -398,13 +1003,16 @@ export async function apply(ctx: Context) {
       const metas = await Promise.all(sl.slice(0, 40).map((s) => sessionInfo(s)));
       const liveStartMap = new Map<string, string | null>();
       const liveStepsMap = new Map<string, any[]>();
+      const lastSavedMap = new Map<string, any>();
       const chunks = await Promise.all(metas.map(async (m) => {
         try {
           const evs = await ctx.memory.readSession(m.id, Math.min(limit, 200));
-          const d = decorate(m.id, evs as any[], reasons, usedReasons);
+          const d = decorate(m.id, evs as any[], reasons, usedReasons, interims, usedInterim);
           liveStartMap.set(m.id, d.liveStart);
           liveStepsMap.set(m.id, d.liveSteps);
-          return d.rows.map((r: any) => ({ ...r, session: m.id, session_title: m.title, platform: m.platform }));
+          lastSavedMap.set(m.id, lastAssistantRow(d.rows as any[]));
+          const rowsWithImages = await attachImages(d.rows as any[]);
+          return rowsWithImages.map((r: any) => ({ ...r, session: m.id, session_title: m.title, platform: m.platform }));
         } catch { return []; }
       }));
       const merged: any[] = [];
@@ -417,10 +1025,15 @@ export async function apply(ctx: Context) {
         const rl = reasoningLive.get(sid);
         const ls = liveStartMap.get(sid) || null;
         const ms = ls ? Math.max(0, Date.now() - Date.parse(ls)) : 0;
+        const lst = await liveStatusFor(sid, liveStepsMap.get(sid) || []);
+        const dl = dedupLiveParts(sid, lastSavedMap.get(sid));
         lives.push({
           session: sid, title: m ? m.title : sid, platform: m ? m.platform : 'web',
-          live: live.get(sid) || '', reasoning: rl?.text || '', reasoning_ms: rl ? Math.max(0, Date.now() - rl.start) : 0,
-          trace: { ms: Number.isFinite(ms) ? ms : 0, steps: liveStepsMap.get(sid) || [] },
+          live: dl.live, ...(dl.interim_parts ? { interim_parts: dl.interim_parts } : {}), reasoning: rl?.text || '', reasoning_ms: rl ? Math.max(0, Date.now() - rl.start) : 0,
+          ...(liveReasonParts(rl) ? { reasoning_parts: liveReasonParts(rl) } : {}),
+          ...(liveReplyTs(sid) ? { reply_ts: liveReplyTs(sid) } : {}),
+          trace: { ms: Number.isFinite(ms) ? ms : 0, steps: lst.steps },
+          ...(lst.status ? { liveStatus: lst.status } : {}),
         });
       }
       const first = lives[0];
@@ -431,52 +1044,98 @@ export async function apply(ctx: Context) {
         session: cur, events: tail, running: lives.length > 0, lives,
         live: first ? first.live : '', reasoning: first ? first.reasoning : '', reasoning_ms: first ? first.reasoning_ms : 0,
         trace: first ? first.trace : { ms: 0, steps: [] },
+        ...(first && first.liveStatus ? { liveStatus: first.liveStatus } : {}),
         error: [...lastError.values()][0] || '', queue: queueAll, canSteer,
       };
     }
 
     const sessionId = url.searchParams.get('session') || await ctx.sessions.current();
     const events = await ctx.memory.readSession(sessionId, limit, before);
-    const d = decorate(sessionId, events as any[], reasons, usedReasons);
+    const d = decorate(sessionId, events as any[], reasons, usedReasons, interims, usedInterim);
+    const rowsWithImages = await attachImages(d.rows as any[]);
     const liveMs = d.liveStart ? Math.max(0, Date.now() - Date.parse(d.liveStart)) : 0;
     const rl = reasoningLive.get(sessionId);
-    return { session: sessionId, events: d.rows, running: runs.has(sessionId), live: live.get(sessionId) || '', error: lastError.get(sessionId) || '', queue: (queued.get(sessionId) || []).map((it) => ({ ...it, session: sessionId })), canSteer,
+    const lst = await liveStatusFor(sessionId, d.liveSteps);
+    const dl = dedupLiveParts(sessionId, lastAssistantRow(d.rows as any[]));
+    return { session: sessionId, events: rowsWithImages, running: runs.has(sessionId), live: dl.live, ...(dl.interim_parts ? { interim_parts: dl.interim_parts } : {}), error: lastError.get(sessionId) || '', queue: (queued.get(sessionId) || []).map((it) => ({ ...it, session: sessionId })), canSteer,
       reasoning: rl?.text || '', reasoning_ms: rl ? Math.max(0, Date.now() - rl.start) : 0,
-      trace: { ms: Number.isFinite(liveMs) ? liveMs : 0, steps: d.liveSteps } };
+      ...(liveReasonParts(rl) ? { reasoning_parts: liveReasonParts(rl) } : {}),
+      ...(liveReplyTs(sessionId) ? { reply_ts: liveReplyTs(sessionId) } : {}),
+      ...(lst.status ? { liveStatus: lst.status } : {}),
+      trace: { ms: Number.isFinite(liveMs) ? liveMs : 0, steps: lst.steps } };
   };
 
   const startRun = (sessionId: string, text: string, images: any[] = []) => {
     const ctrl = new AbortController();
     runs.set(sessionId, ctrl);
     live.set(sessionId, '');
-    const rs = { text: '', start: Date.now() };
+    liveInterim.set(sessionId, []);
+    const runInfo: LiveRun = { startedAt: Date.now(), chunks: [] };
+    liveRuns.set(sessionId, runInfo);
+    const rs: LiveReason = { text: '', start: Date.now(), segs: [], needBreak: false, steerBreak: false, lastChunkAt: 0 };
     reasoningLive.set(sessionId, rs);
     lastError.delete(sessionId);
     const pics = images && images.length ? images : null;
-    // 不 await：HTTP 立即返回，回合在后台跑；半截文字靠 /api/messages 的 live 带出去
-    // 注意：onReasoning 是可选增强——主干没有这个回调（官方未改版本）时会直接忽略该字段，
-    // 思考正文就保持为空，桌面端只显示「深度思考中 · N 秒 · 已行动 N 步」与耗时，不报错也不影响对话；
-    // 用 Promise.resolve().then 包一层，避免 enqueue 同步抛错时跳过下面的收尾逻辑
-    // 带图片时改走渠道图片入口（主干已有能力）：把 peer 绑到当前会话后 receive，图片会作为多模态图片块交给模型
-    const job = pics
-      ? (async () => {
-          const h = getChan();
-          await h.bind(sessionId, sessionId);
-          const r = await h.receive({ peer: sessionId, sender: 'halcyon', messageId: 'halcyon-' + randomUUID(), text, images: pics }, { signal: ctrl.signal });
-          if (r && r.error && !ctrl.signal.aborted) lastError.set(sessionId, String(r.error));
-        })()
-      : Promise.resolve().then(() => ctx.sessions.enqueue({
-          sessionId, text, origin: { platform: 'web', action: 'chat' }, signal: ctrl.signal,
-          onChunk: (t: string) => { if (live.has(sessionId)) live.set(sessionId, (live.get(sessionId) || '') + t); },
-          onReasoning: (t: string) => { const r = reasoningLive.get(sessionId); if (r) r.text += t; },
-        } as any));
+    // 带图消息的图片先按固定 messageId 存档，再 openTurn 落库：/api/messages 就能凭 external_message_id 找回图片
+    const msgId = 'halcyon-' + randomUUID();
+    // [WL local patch 17] 0.1.35 渠道层原本不给流式回调；主干补丁 17 让 openTurn 可选接收 onChunk / onReasoning：
+    // onChunk(delta) 正文增量（只用于展示，不落库）；onReasoning(chunk, round, replace) 思考增量（与 web() 同一条链路）
+    const onChunk = (delta: string) => {
+      if (!delta) return;
+      const now = Date.now();
+      if (!runInfo.firstChunkAt) runInfo.firstChunkAt = now;
+      runInfo.lastChunkAt = now;
+      live.set(sessionId, (live.get(sessionId) || '') + delta);
+      if (!runInfo.chunks) runInfo.chunks = [];
+      runInfo.chunks.push({ text: delta, at: now });
+    };
+    const onReasoning = (chunk: string, round: number, replace?: boolean) => {
+      if (!chunk || reasoningLive.get(sessionId) !== rs) return;
+      const now = Date.now();
+      rs.lastChunkAt = now;
+      let seg = rs.segs.length ? rs.segs[rs.segs.length - 1] : null;
+      // 同一轮且没有工具调用/插话切段时续写；replace=true 表示主干把本轮已显示的别名文本换成标准字段文本
+      const sameRound = !!seg && seg.round === round && !rs.needBreak && !rs.steerBreak;
+      if (!sameRound) {
+        if (seg) seg.end = now;
+        rs.needBreak = false; rs.steerBreak = false;
+        seg = { text: '', start: now, end: now, round };
+        rs.segs.push(seg);
+      } else if (replace) seg.text = '';
+      seg.text += chunk;
+      seg.end = now;
+      rs.text = rs.segs.map((s) => s.text).join('\n\n');
+    };
+    // 不 await：HTTP 立即返回，回合在后台跑
+    // 统一走 0.1.35 渠道层：openTurn 带图 + ChannelTurn.append 中途插话；回合结束后补读最终思考正文。
+    const job = (async () => {
+      const h = getChannel();
+      if (pics) await saveImages(msgId, pics);
+      const msg = { peer: sessionId, sender: 'halcyon', messageId: msgId, text, ...(pics ? { images: pics } : {}) };
+      const turnP = (async () => {
+        await h.bind(sessionId, sessionId);
+        return h.openTurn(msg, { signal: ctrl.signal, onChunk, onReasoning });
+      })();
+      channelTurns.set(sessionId, turnP);
+      try {
+        const turn = await turnP;
+        await turn.result();
+        await pullFinalReasoning(sessionId, runInfo.startedAt);
+      } finally {
+        if (channelTurns.get(sessionId) === turnP) channelTurns.delete(sessionId);
+      }
+    })();
     void job.catch((e: any) => {
       if (!ctrl.signal.aborted) lastError.set(sessionId, String(e?.message ?? e));
     }).finally(() => {
-      if (runs.get(sessionId) === ctrl) { runs.delete(sessionId); live.delete(sessionId); }
+      // 记下这条回复开始流出的时间：落盘后 decorate 用它给消息做排序键（实时态和结束后位置一致）
+      if (runInfo.firstChunkAt) saveReplyStart({ session: sessionId, at: runInfo.firstChunkAt, end: Date.now() });
+      if (runs.get(sessionId) === ctrl) { runs.delete(sessionId); live.delete(sessionId); liveInterim.delete(sessionId); }
+      if (liveRuns.get(sessionId) === runInfo) liveRuns.delete(sessionId);
       if (reasoningLive.get(sessionId) === rs) reasoningLive.delete(sessionId);
-      const txt = rs.text.trim();
-      if (txt) void saveReason({ session: sessionId, start: rs.start, end: Date.now(), ms: Math.max(0, Date.now() - rs.start), text: txt });
+      const parts = rs.segs.map((s) => ({ text: s.text.trim(), start: s.start, end: s.end })).filter((p) => p.text);
+      const txt = (parts.length ? parts.map((p) => p.text).join('\n\n') : rs.text).trim();
+      if (txt) void saveReason({ session: sessionId, start: rs.start, end: Date.now(), ms: Math.max(0, Date.now() - rs.start), text: txt, ...(parts.length ? { parts } : {}) });
       drainQueue(sessionId);
     });
   };
@@ -490,11 +1149,22 @@ export async function apply(ctx: Context) {
     startRun(sessionId, next.text, next.images);
   };
 
-  // 中途插话：把一条纯文本补充并进当前运行回合，模型不中断（补丁 14；没打补丁时由调用方降级为排队）
+  // 中途插话：把一条纯文本补充并进当前运行回合，模型不中断（渠道层 ChannelTurn.append）
   const steer = async (sessionId: string, text: string, messageId?: string) => {
-    if (!canSteer) return { ok: false, status: 'unsupported', reason: '当前主干未启用插话' };
-    const res = await (ctx.sessions as any).steer(sessionId, text, messageId);
+    const mid = typeof messageId === 'string' && messageId.trim()
+      ? messageId.trim()
+      : 'steer_' + randomUUID().replace(/-/g, '').slice(0, 16);
+    const turnP = channelTurns.get(sessionId);
+    if (!turnP) return { ok: false, status: 'closed', reason: '当前没有运行中的回合' };
+    let turn: any;
+    try { turn = await turnP; } catch { return { ok: false, status: 'closed', reason: '回合未启动' }; }
+    const res = await turn.append({ peer: sessionId, sender: 'halcyon', messageId: mid, text });
     const entered = res && (res.status === 'accepted' || res.status === 'duplicate');
+    if (entered) {
+      const rl = reasoningLive.get(sessionId); if (rl) rl.steerBreak = true;
+      // 插话进来后，正在生成的这段回复会被主干丢弃（input.tryFinish 失败 → notifyReset），半截文字一并清掉
+      resetLiveText(sessionId);
+    }
     return { ok: entered, status: res?.status || 'closed', reason: res?.reason || res?.error || '' };
   };
 
@@ -505,8 +1175,8 @@ export async function apply(ctx: Context) {
     const mode = body.mode === 'steer' ? 'steer' : 'queue';
     const sessionId = body.session || await ctx.sessions.current();
     if (runs.has(sessionId)) {
-      // 插话发送：运行中把纯文本并进当前回合，模型不中断；带图片或无补丁时退回排队
-      if (mode === 'steer' && canSteer && text && !images.length) {
+      // 插话发送：运行中把纯文本并进当前回合，模型不中断；带图片时退回排队
+      if (mode === 'steer' && text && !images.length) {
         const r = await steer(sessionId, text, body.messageId);
         if (r.ok) return { ok: true, steered: true, status: r.status };
         // 回合刚结束或还在排队：把原文排进队列，不丢字
@@ -552,7 +1222,6 @@ export async function apply(ctx: Context) {
     const action = typeof body.action === 'string' ? body.action : 'steer';
     if (action === 'steerAll') {
       const sessionId = typeof body.session === 'string' && body.session ? body.session : await ctx.sessions.current();
-      if (!canSteer) return { ok: false, error: '当前主干未启用插话' };
       if (!runs.has(sessionId)) return { ok: false, error: '仅运行中可插话发送' };
       const q = queued.get(sessionId) || [];
       let steered = 0;
@@ -574,7 +1243,7 @@ export async function apply(ctx: Context) {
     const found = await locateQueueItem(body);
     if (!found) return { ok: false, error: '这条消息可能已经开始发送' };
     if (action === 'steer') {
-      if (!canSteer || !runs.has(found.sessionId) || found.item.images.length) return { ok: false, error: '仅运行中且纯文本可插话发送' };
+      if (!runs.has(found.sessionId) || found.item.images.length) return { ok: false, error: '仅运行中且纯文本可插话发送' };
       const r = await steer(found.sessionId, found.item.text, body.messageId);
       if (!r.ok) return { ok: false, error: r.reason || '插话发送失败，请重试' };
       found.items.splice(found.idx, 1);
@@ -691,6 +1360,23 @@ export async function apply(ctx: Context) {
   ctx.web.page(`${PREFIX}/api/messages`, async (req: any, res: any) => {
     try { sendJson(res, 200, await messages(new URL(req.url, 'http://local'))); }
     catch (e: any) { sendJson(res, 500, { error: String(e?.message ?? e) }); }
+  });
+
+  // 带图消息的图片原文件（GET，桌面端凭登录 cookie 读取；只认插件自己存档过的 messageId）
+  ctx.web.page(`${PREFIX}/api/image`, async (req: any, res: any) => {
+    const fail = (status: number) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify({ error: 'image not found' })); };
+    try {
+      const url = new URL(req.url, 'http://local');
+      const id = url.searchParams.get('id') || '';
+      const i = Number(url.searchParams.get('i') || '0');
+      if (!/^[A-Za-z0-9_-]+$/.test(id) || !Number.isInteger(i) || i < 0) { fail(400); return; }
+      const idx = await loadImgIndex();
+      const meta = idx[id] && idx[id][i];
+      if (!meta) { fail(404); return; }
+      const buf = await readFile(join(imgDir, id, i + '.' + meta.ext));
+      res.writeHead(200, { 'content-type': meta.mime, 'content-length': String(buf.length), 'cache-control': 'private, max-age=86400' });
+      res.end(buf);
+    } catch { fail(404); }
   });
 
   ctx.web.page(`${PREFIX}/api/steer`, async (req: any, res: any) => {
@@ -840,6 +1526,45 @@ export async function apply(ctx: Context) {
     catch (e: any) { sendJson(res, e?.status || 500, { error: String(e?.message ?? e) }); }
   });
 
+  // —— 创建桌面快捷方式：在桌面建一个名为 Halcyon 的快捷方式指向 Halcyon.exe ——
+  const makeDesktopShortcut = async (port: number) => {
+    if (process.platform !== 'win32') throw Object.assign(new Error('仅在 Windows 上支持创建桌面快捷方式'), { status: 400 });
+    const dir = join(pluginDir, 'desktop');
+    const exe = join(dir, 'Halcyon.exe');
+    if (!existsSync(exe)) throw Object.assign(new Error('找不到 Halcyon.exe：' + exe), { status: 404 });
+    // 路径经环境变量传入，避免中文/空格引发 PowerShell 引号转义问题；用桌面 Shell 文件夹而非硬编码 USERPROFILE\Desktop
+    const ps = [
+      "$ErrorActionPreference='Stop'",
+      '$ws = New-Object -ComObject WScript.Shell',
+      "$desktop = [Environment]::GetFolderPath('Desktop')",
+      "$lnk = Join-Path $desktop 'Halcyon.lnk'",
+      '$sc = $ws.CreateShortcut($lnk)',
+      '$sc.TargetPath = $env:HALCYON_EXE',
+      '$sc.WorkingDirectory = $env:HALCYON_DIR',
+      "$sc.Arguments = '--port ' + $env:HALCYON_PORT",
+      '$sc.IconLocation = $env:HALCYON_EXE + ",0"',
+      "$sc.Description = 'WL桌面控制台 Halcyon'",
+      '$sc.Save()',
+      'Write-Output $lnk'
+    ].join('\n');
+    return await new Promise<{ ok: boolean; path: string }>((resolve, reject) => {
+      execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        windowsHide: true, timeout: 10000,
+        env: { ...process.env, HALCYON_EXE: exe, HALCYON_DIR: dir, HALCYON_PORT: String(port) }
+      }, (err, stdout) => {
+        if (err) return reject(Object.assign(new Error('创建快捷方式失败：' + String(err.message || err)), { status: 500 }));
+        resolve({ ok: true, path: String(stdout || '').trim() });
+      });
+    });
+  };
+  ctx.web.api(`${PREFIX}/api/desktop-shortcut`, async (req: any, res: any) => {
+    try {
+      const port = portFromHostHeader(req, await instancePort());
+      sendJson(res, 200, await makeDesktopShortcut(port));
+    }
+    catch (e: any) { sendJson(res, e?.status || 500, { error: String(e?.message ?? e) }); }
+  });
+
   ctx.web.page(`${PREFIX}/api/desktop-status`, async (req: any, res: any) => {
     try {
       const port = portFromHostHeader(req, await instancePort());
@@ -849,7 +1574,7 @@ export async function apply(ctx: Context) {
   });
 
   // 插件管理里的「设置」入口：一个启动按钮，加一个开机自启开关
-  const HALCYON_SETTINGS_PAGE = "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>WL桌面控制台</title>\n<style>\n  :root { color-scheme: dark; }\n  * { box-sizing: border-box; }\n  body { margin: 0; padding: 28px 24px; background: #17191e; color: #e6e8ec;\n         font: 14px/1.7 \"Segoe UI\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", sans-serif; }\n  .wrap { max-width: 560px; }\n  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }\n  .sub { margin: 0 0 22px; color: #9aa0ab; }\n  .card { background: #1e2128; border: 1px solid #2b2f38; border-radius: 10px; padding: 18px; }\n  .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }\n  .label { color: #9aa0ab; }\n  #status { font-weight: 600; }\n  #status.on { color: #6cc98a; }\n  #status.off { color: #9aa0ab; }\n  button { padding: 9px 18px; border: 0; border-radius: 8px; background: #4c7df0; color: #fff;\n           font: inherit; font-weight: 600; cursor: pointer; }\n  button:hover { background: #5b8af5; }\n  button:disabled { background: #3a4a6b; cursor: default; }\n  .check { display: flex; align-items: center; gap: 8px; margin-top: 16px; cursor: pointer; }\n  .check input { accent-color: #4c7df0; width: 15px; height: 15px; }\n  .hint { margin: 18px 0 0; color: #7c828d; font-size: 12px; }\n  code { color: #c7ccd6; }\n  .msg { margin-top: 10px; min-height: 20px; color: #9aa0ab; }\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n  <h1>WL桌面控制台</h1>\n  <p class=\"sub\">Halcyon —— WhaleLife 的桌面窗口。对话、模型服务、插件管理、人格与记忆都在里面。</p>\n  <div class=\"card\">\n    <div class=\"row\"><span class=\"label\">桌面端状态</span><span id=\"status\" class=\"off\">…</span></div>\n    <button id=\"launch\">启动桌面端</button>\n    <label class=\"check\"><input type=\"checkbox\" id=\"auto\"> 启动 WhaleLife 时自动打开桌面端</label>\n    <div class=\"msg\" id=\"msg\"></div>\n  </div>\n  <p class=\"hint\">桌面端程序在 <code>plugins/whalelife-console/desktop/Halcyon.exe</code>，也可以用文件管理器直接双击它。</p>\n</div>\n<script>\n(function () {\n  var base = '/plugins/whalelife-console';\n  var statusEl = document.getElementById('status');\n  var autoEl = document.getElementById('auto');\n  var msgEl = document.getElementById('msg');\n  var btn = document.getElementById('launch');\n\n  function setStatus(on) {\n    statusEl.textContent = on ? '正在运行' : '未运行';\n    statusEl.className = on ? 'on' : 'off';\n  }\n\n  function refresh() {\n    fetch(base + '/api/desktop-status').then(function (r) { return r.json(); })\n      .then(function (j) { setStatus(!!j.running); }).catch(function () {});\n    fetch(base + '/api/desktop-startup').then(function (r) { return r.json(); })\n      .then(function (j) { autoEl.checked = !!j.openDesktopOnStart; }).catch(function () {});\n  }\n\n  btn.onclick = function () {\n    btn.disabled = true;\n    msgEl.textContent = '';\n    fetch(base + '/api/desktop-launch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })\n      .then(function (r) { return r.json(); })\n      .then(function (j) {\n        if (j.error) { msgEl.textContent = j.error; return; }\n        msgEl.textContent = j.started ? '已启动，窗口马上就出来了。' : '已经在运行了。';\n        setStatus(true);\n      })\n      .catch(function () { msgEl.textContent = '启动失败，看一下 WhaleLife 的终端。'; })\n      .finally(function () { setTimeout(function () { btn.disabled = false; }, 600); });\n  };\n\n  autoEl.onchange = function () {\n    fetch(base + '/api/desktop-startup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ openDesktopOnStart: autoEl.checked }) })\n      .then(function (r) { return r.json(); })\n      .then(function (j) { if (j.error) msgEl.textContent = j.error; })\n      .catch(function () {});\n  };\n\n  refresh();\n})();\n</script>\n</body>\n</html>\n";
+  const HALCYON_SETTINGS_PAGE = "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>WL桌面控制台</title>\n<style>\n  :root { color-scheme: dark; }\n  * { box-sizing: border-box; }\n  body { margin: 0; padding: 28px 24px; background: #17191e; color: #e6e8ec;\n         font: 14px/1.7 \"Segoe UI\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", sans-serif; }\n  .wrap { max-width: 560px; }\n  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }\n  .sub { margin: 0 0 22px; color: #9aa0ab; }\n  .card { background: #1e2128; border: 1px solid #2b2f38; border-radius: 10px; padding: 18px; }\n  .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }\n  .label { color: #9aa0ab; }\n  #status { font-weight: 600; }\n  #status.on { color: #6cc98a; }\n  #status.off { color: #9aa0ab; }\n  button { padding: 9px 18px; border: 0; border-radius: 8px; background: #4c7df0; color: #fff;\n           font: inherit; font-weight: 600; cursor: pointer; }\n  button:hover { background: #5b8af5; }\n  button:disabled { background: #3a4a6b; cursor: default; }\n  .btnrow { display: flex; gap: 10px; flex-wrap: wrap; }\n  button.secondary { background: #2b2f38; border: 1px solid #3a3f4a; color: #e6e8ec; }\n  button.secondary:hover { background: #343945; }\n  button.secondary:disabled { background: #2b2f38; border-color: #3a3f4a; color: #7c828d; }\n  .check { display: flex; align-items: center; gap: 8px; margin-top: 16px; cursor: pointer; }\n  .check input { accent-color: #4c7df0; width: 15px; height: 15px; }\n  .hint { margin: 18px 0 0; color: #7c828d; font-size: 12px; }\n  code { color: #c7ccd6; }\n  .msg { margin-top: 10px; min-height: 20px; color: #9aa0ab; }\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n  <h1>WL桌面控制台</h1>\n  <p class=\"sub\">Halcyon —— WhaleLife 的桌面窗口。对话、模型服务、插件管理、人格与记忆都在里面。</p>\n  <div class=\"card\">\n    <div class=\"row\"><span class=\"label\">桌面端状态</span><span id=\"status\" class=\"off\">…</span></div>\n    <div class=\"btnrow\">\n      <button id=\"launch\">启动桌面端</button>\n      <button id=\"shortcut\" class=\"secondary\">创建桌面快捷方式</button>\n    </div>\n    <label class=\"check\"><input type=\"checkbox\" id=\"auto\"> 启动 WhaleLife 时自动打开桌面端</label>\n    <div class=\"msg\" id=\"msg\"></div>\n  </div>\n  <p class=\"hint\">桌面端程序在 <code>plugins/whalelife-console/desktop/Halcyon.exe</code></p>\n</div>\n<script>\n(function () {\n  var base = '/plugins/whalelife-console';\n  var statusEl = document.getElementById('status');\n  var autoEl = document.getElementById('auto');\n  var msgEl = document.getElementById('msg');\n  var btn = document.getElementById('launch');\n  var scBtn = document.getElementById('shortcut');\n\n  function setStatus(on) {\n    statusEl.textContent = on ? '正在运行' : '未运行';\n    statusEl.className = on ? 'on' : 'off';\n  }\n\n  function refresh() {\n    fetch(base + '/api/desktop-status').then(function (r) { return r.json(); })\n      .then(function (j) { setStatus(!!j.running); }).catch(function () {});\n    fetch(base + '/api/desktop-startup').then(function (r) { return r.json(); })\n      .then(function (j) { autoEl.checked = !!j.openDesktopOnStart; }).catch(function () {});\n  }\n\n  btn.onclick = function () {\n    btn.disabled = true;\n    msgEl.textContent = '';\n    fetch(base + '/api/desktop-launch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })\n      .then(function (r) { return r.json(); })\n      .then(function (j) {\n        if (j.error) { msgEl.textContent = j.error; return; }\n        msgEl.textContent = j.started ? '已启动，窗口马上就出来了。' : '已经在运行了。';\n        setStatus(true);\n      })\n      .catch(function () { msgEl.textContent = '启动失败，看一下 WhaleLife 的终端。'; })\n      .finally(function () { setTimeout(function () { btn.disabled = false; }, 600); });\n  };\n\n  scBtn.onclick = function () {\n    scBtn.disabled = true;\n    msgEl.textContent = '';\n    fetch(base + '/api/desktop-shortcut', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })\n      .then(function (r) { return r.json(); })\n      .then(function (j) {\n        if (j.error) { msgEl.textContent = j.error; return; }\n        msgEl.textContent = '已在桌面创建「Halcyon」快捷方式。';\n      })\n      .catch(function () { msgEl.textContent = '创建失败，看一下 WhaleLife 的终端。'; })\n      .finally(function () { setTimeout(function () { scBtn.disabled = false; }, 600); });\n  };\n\n  autoEl.onchange = function () {\n    fetch(base + '/api/desktop-startup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ openDesktopOnStart: autoEl.checked }) })\n      .then(function (r) { return r.json(); })\n      .then(function (j) { if (j.error) msgEl.textContent = j.error; })\n      .catch(function () {});\n  };\n\n  refresh();\n})();\n</script>\n</body>\n</html>\n";
   ctx.web.page(`${PREFIX}/settings`, async (_req: any, res: any) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end(HALCYON_SETTINGS_PAGE);

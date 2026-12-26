@@ -603,28 +603,6 @@ namespace HalcyonDesktop
             if (c == null || c.IsDisposed) return;
             try { c.BeginInvoke(a); } catch { }
         }
-
-        public static bool IsOver(Control c, Point screenPt)
-        {
-            if (c == null || !c.Visible) return false;
-            return c.RectangleToScreen(c.ClientRectangle).Contains(screenPt);
-        }
-
-        public static string FormatBytes(long bytes)
-        {
-            if (bytes < 1024) return bytes + " B";
-            if (bytes < 1048576) return (bytes / 1024.0).ToString("0.0") + " KB";
-            return (bytes / 1048576.0).ToString("0.0") + " MB";
-        }
-
-        public static string FmtLocal(string iso)
-        {
-            if (string.IsNullOrEmpty(iso)) return "";
-            DateTime d;
-            if (DateTime.TryParse(iso, null, System.Globalization.DateTimeStyles.RoundtripKind, out d))
-                return d.ToLocalTime().ToString("MM-dd HH:mm");
-            return "";
-        }
     }
 
     public class TraceStep
@@ -636,6 +614,22 @@ namespace HalcyonDesktop
         public long Ms;
         public string Detail;
         public string Action;
+        public string ts;
+        public string Id;       // 稳定标识（工具调用 id / 档案 call），用于记住步骤展开状态
+        public string Status;   // running | ok | fail | cancelled
+        public string Args;     // 展开详情：参数
+        public string Output;   // 展开详情：输出/结果
+        public bool Running { get { return Status == "running"; } }
+    }
+
+    // 当前回合的实时阶段（插件从执行档案 + 流式回调合成）：DSH 式动态状态行（等待响应中 / 正在读取任务输出…）
+    public class LiveStatus
+    {
+        public string Phase;    // waiting_model | reasoning | preparing | tool | reading_output | replying
+        public string Label;
+        public string Detail;
+        public int Round;
+        public long ElapsedMs;
     }
 
     public class Evt
@@ -644,12 +638,23 @@ namespace HalcyonDesktop
         public string text;
         public string ts;
         public string id;
+        public bool steered;
         public long thinkMs;
         public List<TraceStep> steps;
         public string reasoning;
+        public List<ReasonPart> reasonParts; // 分段思考正文（含每段起始 ts），为空时回退整段 reasoning
         public string personaId;
         public string personaName;
         public List<Image> images;
+        public LiveStatus liveStatus;        // 仅 __live 事件带：当前阶段与动态文案
+        public string replyTs;               // 正文开始流出的时间（reply_ts）：回复原子的排序键，实时态与落盘后共用，位置不跳
+        public List<ReasonPart> interimParts;  // 工具调用前流出过的正文段（interim_parts：text + 首 chunk ts），独立显示在对应工具步骤之前
+    }
+
+    public class ReasonPart
+    {
+        public string text;
+        public string ts;
     }
 
     public class SessionItem
@@ -666,7 +671,6 @@ namespace HalcyonDesktop
     static class J
     {
         public static Dictionary<string, object> Obj(object o) { return o as Dictionary<string, object>; }
-        public static object[] Arr(object o) { return o as object[]; }
         public static string S(Dictionary<string, object> d, string k)
         {
             object v;
@@ -1084,6 +1088,29 @@ namespace HalcyonDesktop
             }
         }
 
+        private static byte[] GetBytesOnce(string url)
+        {
+            using (var wc = new LongWebClient())
+            {
+                wc.Proxy = null;
+                string ck = CookieHeader();
+                if (!string.IsNullOrEmpty(ck)) wc.Headers[HttpRequestHeader.Cookie] = ck;
+                return wc.DownloadData(url);
+            }
+        }
+
+        // 取二进制（带图消息的图片原文件）；401 时重登一次
+        public static byte[] GetBytes(string url)
+        {
+            try { return GetBytesOnce(url); }
+            catch (WebException ex)
+            {
+                if (!Is401(ex)) throw;
+                if (string.IsNullOrEmpty(Login())) throw;
+                return GetBytesOnce(url);
+            }
+        }
+
         private static string PostOnce(string url, string json)
         {
             using (var wc = new LongWebClient())
@@ -1167,12 +1194,6 @@ namespace HalcyonDesktop
             BackColor = Theme.SideBg;
             Invalidate();
         }
-
-        public void SetActionable(bool on)
-        {
-            Cursor = on ? Cursors.Hand : Cursors.Default;
-        }
-
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
@@ -1190,10 +1211,6 @@ namespace HalcyonDesktop
             using (var sf = new StringFormat { LineAlignment = StringAlignment.Center })
                 g.DrawString(_text, _font, b, new RectangleF(30, 0, Width - 36, Height), sf);
         }
-    }
-
-    public class ImeTextBox : TextBox
-    {
     }
 
     // 推理等级下拉菜单（替代原生 <select>）：淡入+上滑出场，悬停胶囊在选项间滑动，选中项带对勾
@@ -1490,7 +1507,7 @@ namespace HalcyonDesktop
 
     // 输入框上方的队列条（对齐 DSH QueueDock，适配 Halcyon 自绘风格）：
     // 单条直接显示；多条折叠为「N 条排队消息」可展开；每行带 编辑 / 删除 / 插话发送 按钮
-    public class QueueDock : Control
+    public class QueueDock : Control, IWheelTarget
     {
         public class Row
         {
@@ -1997,19 +2014,29 @@ namespace HalcyonDesktop
             }
         }
 
+        private double wheelCarry = 0;
+
+        public bool WheelAt(Point clientPoint, int delta)
+        {
+            if (rows.Count <= 1 || !expanded) return false;
+            int listH = ListHeight();
+            int maxScroll = Math.Max(0, rows.Count * RowH - listH);
+            if (maxScroll <= 0) return false;
+            int px = WheelUtil.Px(delta, RowH, ref wheelCarry);
+            if (px == 0) return true;
+            int ns = scrollPx - px;
+            if (ns < 0) ns = 0;
+            if (ns > maxScroll) ns = maxScroll;
+            if (ns == scrollPx) return true;
+            scrollPx = ns;
+            Invalidate();
+            return true;
+        }
+
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (rows.Count <= 1 || !expanded) return;
-            int listH = ListHeight();
-            int maxScroll = Math.Max(0, rows.Count * RowH - listH);
-            if (maxScroll <= 0) return;
-            int ns = scrollPx - (e.Delta / 120) * RowH;
-            if (ns < 0) ns = 0;
-            if (ns > maxScroll) ns = maxScroll;
-            if (ns == scrollPx) return;
-            scrollPx = ns;
-            Invalidate();
+            WheelAt(e.Location, e.Delta);
         }
 
         private void BeginEdit(int i)
@@ -2136,10 +2163,11 @@ namespace HalcyonDesktop
         private const int ColMax = 860;
         private const int FrameY = 8;
         private const int FrameBot = 16;
-        // 卡片几何对齐 DSH：8 卡顶 + 38 文本区 + 12 间距 + 2 + 34 控件行 + 6 底距 ≈ 100
+        // 卡片几何：文字区占满左侧竖向空间（10 上距 + 80 文本 + 10 底距 = 100），
+        // 宽度停在推理胶囊左边 12px 处（与右下推理胶囊/发送按钮水平不相交），不再被按钮行挤成半高
         private const int FrameH = 100;
-        private const int TextTop = 12;      // 文本区上边距（卡顶 8 + 文本上内边距 4）
-        private const int TextH = 38;        // 文本区高度
+        private const int TextTop = 10;      // 文本区上边距（相对卡片顶）
+        private const int TextH = 80;        // 文本区高度（FrameH - 10 顶 - 10 底，占卡高 80%）
         private const int SendSize = 34;     // 主按钮 34px 圆（DSH primary）
         private const int SendRightPad = 8;  // 主按钮距卡片右边 8
         private const int SendBottomPad = 8; // 主按钮距卡片底边 8
@@ -2546,6 +2574,7 @@ namespace HalcyonDesktop
             string bg = Theme.Hex(Theme.InputBg);
             string fg = Theme.Hex(Theme.TextPri);
             string ter = Theme.Hex(Theme.TextTer);
+            string heat = Theme.IsLight ? "#923b0f" : "#ff8549";
             string thumb = Theme.Hex(Theme.Thumb);
             string thumbHover = Theme.Hex(Theme.ThumbHover);
             string dropBg = Theme.Hex(Theme.PillHover);
@@ -2555,22 +2584,25 @@ namespace HalcyonDesktop
                 + "html,body{margin:0;padding:0;height:100%;background:" + bg + ";overflow:hidden;}"
                 + "#t{display:block;width:100%;height:100%;box-sizing:border-box;border:0;outline:0;resize:none;background:transparent;"
                 + "color:" + fg + ";font-family:'Microsoft YaHei UI','Microsoft YaHei',sans-serif;font-size:14px;line-height:22px;"
-                + "padding:0 2px;margin:0;caret-color:" + fg + ";overflow-y:auto;white-space:pre-wrap;}"
+                + "padding:10px 2px 0 2px;margin:0;caret-color:" + fg + ";overflow-y:auto;white-space:pre-wrap;}"
                 + "#t::placeholder{color:" + ter + ";}"
                 + "#t::-webkit-scrollbar{width:8px;}"
                 + "#t::-webkit-scrollbar-thumb{background:" + thumb + ";border-radius:4px;}"
                 + "#t::-webkit-scrollbar-thumb:hover{background:" + thumbHover + ";}"
-                + "#t::-webkit-scrollbar-track{background:transparent;}"
+                + "#t::-webkit-scrollbar-track{background:transparent;margin:6px 0;}"
                 + "#drop{display:none;position:fixed;left:0;top:0;right:0;bottom:0;box-sizing:border-box;align-items:center;justify-content:center;"
                 + "background:" + dropBg + ";border:1.5px dashed " + dropLine + ";border-radius:8px;color:" + dropInk + ";"
                 + "font-family:'Microsoft YaHei UI',sans-serif;font-size:13px;pointer-events:none;user-select:none;z-index:2;}"
                 + "body.drag #drop{display:flex;}"
                 + "body.drag #t::placeholder{color:transparent;}"
-                + "</style></head><body><textarea id='t' placeholder='说点什么…（Enter 发送，Shift+Enter 换行）' spellcheck='false'></textarea>"
+                + FxCss(fg, heat, !Theme.IsLight)
+                + "</style></head><body" + (Theme.IsLight ? "" : " class='dark'") + "><textarea id='t' placeholder='说点什么…（Enter 发送，Shift+Enter 换行）' spellcheck='false'></textarea>"
                 + "<div id='drop'>松开以添加图片</div>"
+                + "<div id='fx'></div><div id='mir'></div>"
                 + "<script>var t=document.getElementById('t');"
                 + "function post(s){try{chrome.webview.postMessage(s);}catch(e){}}"
-                + "t.addEventListener('input',function(){post('T'+t.value);});"
+                + FxJs()
+                + "t.addEventListener('input',function(ev){fxInput(ev);post('T'+t.value);});"
                 + "t.addEventListener('focus',function(){post('F');});"
                 + "t.addEventListener('blur',function(){post('B');});"
                 + "t.addEventListener('keydown',function(ev){if(ev.key==='Enter'&&!ev.shiftKey&&!ev.isComposing&&ev.keyCode!==229){ev.preventDefault();if(ev.ctrlKey||ev.metaKey){post('A');}else{post('S');}}});"
@@ -2581,13 +2613,122 @@ namespace HalcyonDesktop
                 + "document.addEventListener('drop',function(ev){ev.preventDefault();dragDepth=0;document.body.classList.remove('drag');var fs=ev.dataTransfer&&ev.dataTransfer.files;if(!fs||!fs.length){post('H');return;}"
                 + "var left=fs.length,got=[];function done(){if(--left===0){if(got.length)post('I'+JSON.stringify(got));else post('H');}}"
                 + "for(var i=0;i<fs.length;i++){(function(f){var rd=new FileReader();rd.onload=function(){var s=String(rd.result||''),c=s.indexOf(',');got.push({n:f.name||'',b:c>=0?s.slice(c+1):''});done();};rd.onerror=done;rd.readAsDataURL(f);})(fs[i]);}});"
-                + "window.__setText=function(v){t.value=v;};"
+                + "window.__setText=function(v){t.value=v;lastVal=v||'';fxClear();};"
                 + "window.__setPlaceholder=function(v){t.placeholder=v;};"
                 + "window.__focus=function(){t.focus();};"
                 + "t.focus();"
                 + "</script></body></html>";
         }
 
+
+        // ===== xQc 彩蛋（swarm it / zerg it / megacook）：触发规则、动画参数与 zergling 雪碧图移植自 Codex 桌面端 =====
+        private const string FxZerglingB64 = "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUEAAAGobWV0YQAAAAAAAAAvaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAALGlsb2MAAAAARAAAAgABAAAAAQAAAdAAAApGAAIAAAABAAAMFgAACY8AAABCaWluZgAAAAAAAgAAABppbmZlAgAAAAABAABhdjAxQ29sb3IAAAAAGmluZmUCAAAAAAIAAGF2MDFBbHBoYQAAAAAaaXJlZgAAAAAAAAAOYXV4bAACAAEAAQAAANdpcHJwAAAAsWlwY28AAAAUaXNwZQAAAAAAAAEAAAAAIAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EgAAAAAAATY29scm5jbHgAAgACAAGAAAAAFGlzcGUAAAAAAAABAAAAACAAAAAOcGl4aQAAAAABCAAAAAxhdjFDgQAcAAAAADhhdXhDAAAAAHVybjptcGVnOm1wZWdCOmNpY3A6c3lzdGVtczphdXhpbGlhcnk6YWxwaGEAAAAAHmlwbWEAAAAAAAAAAgABBAECgwQAAgQFBocIAAAT3W1kYXQKCTgdP/7SBAQDIDK4FBLAA444YlCCuCjxNm/CT8zemKom1RCatbm/0ZxbmcCGZZzBF0f8FyORUbx0aq6myIARthMXqIyiU6ImWa3McRLOuSQu42OnzjDZh96TFoLhmm7Qk+76G8hDak3d28wIb9eCqkmArd6rBJarmIz4KyeW3Y/YXy7KA/4sbJsBTR0FA2M3JNDlfxiIe9h6S2JDum7PCX37Mq55pDQUth2SSCPAVRuURX+p0TF3U+ywP0aEYQBIaJpglW8IIdDDWD6nwiEgPYBr/rn5RHYFmNVEJWDdbvbtwM0pdFDqcbqPG0RdETEUsYjzdP0FA0P9NJIDorlwIWeqbtEubptXTqvEU/O/+ZPPDaKdj9cb9GOyCIJV5q5at0pdX9G83ASG4bMDmxdrUvQBaNYiXDlohZ2p/eeoSN/44ZWUaBDShzha9d93lHTZPXzWDEAiteGnDlw2dKOF14bHaXGnkWZBFCqU6modgH+nNbVc9MzgvPFBUSRXDPFH/bjWUFEfImN7MUFwl9KbKUY7HyunoSYjCuMOGcTm+dOqalYU2D+ARjCWMWvHOvcHK8Ml5VV6rkpijjZEKFyQrcSu52izh0j6h4U+8DHrtIkayiwBWanFcUsy9cUgeyHH3cEyKos3Jvg9pJaYZLkxBasMrVTHxHe21SE0ZW3DKi5HCXcLoALgs5opBG7Vl9+Gg48EKY5GCgPL7xhwvQVfKLtWPPbCuGAQfczlqgcUV+5vTOunh21LUcJCjJ6pdCBdV6vdoflm/fjUDQTTRRuwrMlI5aLLlZbUTBCktZJvkEKv5xbdhs+Ryi3GlvrxxEQT5IA8oRnWk9YsZhMgNfdlvdtFZQdH1edfbcQbdog1xTe9SHOoYDX7K9cuzMHMxagZcJsrqRy4fcb0VU6KNiDjTuOtsOZwIz+OfbWd6no81tj8oT87O8RmRhtjm6Rm5AK6xPNlgIvDmsRA7DCmzcHUquMvCxa4pkB8lGl/HvXpp+MTYSspmx9fHR4LCTKoQuuJUStct1ocZ9jvOlnWUZMCGGJtHjcnVCn/ts9tnIpn+Iabx3oSnERREeDsLI25GqxYszvjvbcu6NG3BBHuG0UAGcsLVx+Xvk30dVyXK0XGV5u02ACRYhgQHh/0ExveaxS/b1IBWkdW2yQf73Msv6QJt7nKu4AH9k0SfaD+d79+ZqJAPFciCFN59Ts9Wd5LhUuMgN/D1GJ3166JSd9o0G5THdjptHp8zNcUtXSK1zOQRvQcsvHQeRGpMfs3vijJmSf4cThnycayofJxLWzVrpdc5vmZTHfjIgPRxeGDUAB61O+jTjwAXioOaGUQ1Or03LFE1o2+Qu6M6sRXztmiOxcqxtKvTSACBZiK/Q0/BXncsHRv5kA3ZoFk8DIto0KDtDNgZwvY27e5VbQ9UYwuq6i9oSC60CioJkoupjC+ErCWgT9iEl/+ms029uLdXrI972UdQe45SjrZZ01ag2lHtwM0E9TF2rBFzRgCy2PJiyrpOY89D3ktFZs1Xsy/iOVZTLUpG6YI9c+8M4KslCYkRlqpv5o+R/ukeJhDnH3ZAfsiBjXjdJgfLeNb0c8hY3AFxzlVFKyqe0v0UYusl+ufeQ02EuTHbx4xMVicH4wd9JE5ttfZTAy7V1OjUunR2cU3wABjaM0qvxytUnLLa4WyGipaCWMd8TTiLylxjIO4u4MyA4dihZqdmsMbneglJ5wIAmPC9aBeF70fub3C7yDTYRaocpo5rbfsof3enyIrnoLaVdJHx0d0NFqTScFm6l2nZPZcGhqw+btqLiw46kHtlAnJvAfGEJ3RKMaRyfpHvFyUstWlcbtlfynLu+nvf8G/v5oP3rnwwLuX8y0xc3RrHdXbiIGXTQRjgr2vUtVxDXn5nQdbJK1r6z3ZvxY8sU6BuHizVP40EWgU7Iz5/w4vNK6xVS4kjSUUpL9er585udKIkeLJVVI0Nf2DYZWPuhANuu4P8XjeudOw3qhA7G1/NdHnQWPP9X81oRh3PkWfEwscknsRBgFamlmGizKE/LookYObhugFmOZpHk87X4gtzWYtBQt4bumk6ue44EIWQeRXBjBUVLAL455NOUytN0oYcHtIQ8+scApWiHnwdrIReUOaOWHWRlQpbHN9GJBmSkip5H4pqkOhsijsssyNk/TdHrs8Lgkgq89il3qBVDTMAbnOGl5NkKMSHk2IuGXrT70sRoOfsMt4n+wHgtyVT7LBbsQP1cKTE+0pG25o437Cwlbbseye/z18kzn3IH1HFAfqarxE69S9eOIWDq6gR3oPYGhU/SCWWYS4yN+RpPOgBhRO5pbVnF9TWm4NZuBeWuCSadC1pPd4spvbWqczXmoGTDY2IwskL9loIRPOPhb8ogHj6h7IqIU+0dwcEUfEDzBeOEFej85kxwx36bNTW28nD+UF+TP2FHLinXIDHMRUCuqFAgTa08jDFa7A3NbU4dAmb+x5ESC7KhQWRBKIdaMtOiRJXhzshs1lHmqn1ZqUj6dFC66kla3JPkFgaZ7w3belrtbRmcvAGK71mb2KFihEVC8wgFRAJd25RWRd7No4l8QTe/Iux7fQ43iVOlfSFc5NTAbAtljFK5q35vTvgFWb2sYj/dQJBIQzbdZtquldzLTBTaja3/WUDzVO6hBzKTpsDCu2LSxuE8Ur4O1q2amU/V8tm8+W7f63XGE2qCNE68VzM+T+gY1U8Uw94PYDGtP0oQr1/qtwaD3c8Oj4wunymNFk1KiAttwU9TECtuThFvagnpTJVAkBE5gJYRVyhiPe8AoODx97+ENNIDR2120FD7sQ/j9sWsIkfY9IE7rlGEOths23hlAdWBcbS6Voz99yhj4Dox1WgmzkgH9iziWBTVxgYb3cgL5wXeaTvayE4XpZhYcej5c9McrU4I6gDFPU7ZhEM7ggP439UDmwZD83qmE1eUbAzt11JqmQMCGudFN+3iSyYfto8Qcc6aJg5OIf4nhLbAIPxK4z9CXKO8NkdN/tYjv+9Bj//HFJ+nk9Zd3+VR5EdcIMPShmIjXDbDLpJfAmE36/mCggPqHMsoryzb89nM3xKjGSArH86V9+KZog22kmk4nG0BvbqNg6RvvBEJiszm2Bhee+Q2ABdZi2hyNWRY/ctLN6C5hEcjVwQt3dl2K8wxFGh6ruxo8hN0cBLJcMOLyMmvWFGcFZ9h/776eAjUYWgbj7vhVzLwPoAS/qf14KlaJ/wJrdiyRtVxm5BlfPRgMV4Mb7CPhg4OhA11oeul6pExCjCAYxdyvUXEduPakdJb25u1Ymh5DIZEYT/YDdvO6CpAeCtQlUwn9EcFtL+X18SE+eL729OvMgyzqO8x+ws95SFRYw/IoABeooyJQnIK7BBR1Q8anhIY2mweNl1Oy6K9qG5IH6tW1S7CVROR8tLKN9VVaA6rPjLu0eQIatBkKJPJ/Rh87EKQkYtJJK+w2IXJ5VKKNWBOHacL5ntW0JDTCrRinx8mV7mDDBzDxyUKAmiAoJGB0//tMCAgCgMoETEgAMMJLo8TLfInCvbj3arvEAuruTtRD0nglrBsRCMIZvJBMwE5JfARDCGscFlLygqmz1TPQyLfWhzDeurf6KY+lB70K5QKL+yvIVEzx75GgyXINH6/aExtGb2tdB43+qgEZVRL5qP+HUGfjSq3mPKAUj/R3nnneKZtYvDRVHhwjFjx/XD58jyfhCuhrmnWqLK4FJ4xL7e8fKT4oiY3J2ZOA5KtxPcxSt7u3RfSo8lbiodk4HragyEjwxLvo5DjwDP9Izeu0hYr5SfSB0U6FFnoz5L9nu+chViAnYmBPLrpAgwSsYo83IGlP10ExZSYQyLd3YJFR01ReKhgT5uJf2tVUguUCl80MzfhH/uMC4Lb9ta8KnTgeerw3/2Nh5Y86iB42DDu8PIvQODacV+EjTIG5z4MyTAhEXSKZbbcyDOYWlol0uubBsb8+ieqQuDwx25lCYtsAZTgXotSbXMF/IK3s1evx+5uFbIcmh7ZkOJ6uPtWcJaW1Nd/UY5qG9QFU1AQzwiW7Wmhhr1fOdhm7UCZ8K7QsNYkcYa2V78Y5bjhEk2xZFmwD7LrDQRAZd9y80Q3SHP+Qaj86YJLEBzIzZ69x7qm42Ll1HbZK9Z+r6EDsZp4OZqZQyvdC5Y0cqbl6zsuw+N06GX5554EJ+WmtDYBeDRMXdjoP2SRtFSaExIlfPLoaxu0vvWHFGS5Ac9fvS+KtEM/cQJjzQo4j7EmZIVBsWblRkRnimscDT3BHQ10Ipg3tKMNJgtt0u0tAgJbKtydhQsOxvwQkzn01T9TFYne8JzQ2c4S0rYKTOqRL2AwZvliXUX42TgzpgxhO3nRmgHk1yhoxEz201LDr2Wj8Ir7O2+QyVUJ+YhCeOrOeet43HJadOlStQhzJaXVoJCaT8i1S9EnEMU4n2vJFCDzgK+qf/fXX0WtqDqKaXg+HguIrbw8y0numYMp+lngZ0oXCtEAW3MS5cvzUyTk9sve+FYY+9DBECPhzMK6zwHlk/g/WywPPjAFqkdjE67Nmjt3INrCoS6VtIjXoqpeksqerdnRBZXC6VAZsNSpSmVeKXrw+VElMofG03uz1Dm4YGh1g4Je8Gxpu5sDmPOoY513ZxmRH7l3MQnhRdKtZmY6S8ds/je1W3QVIPg9msQct7duYrX8WbdX3ACt1CRA2DtBjVGSsjxn9EVV5R+s9YWuPE6avlEDWkFZjKflQRp47DC4WuSGBQJTJ6/1UtBdrknpJPboONhzwZXcFf5aCssqwNoY1s1qgTzzRyiHNrJpx1gUAxkE2lVd8E1Prt4c6NKybwESqWwCNZSeVWCbz5/E3luDKLH/7BzH/+WYGu2TXtgj4VLD8I2BDi/6msivFh/aXdn57IzsPNb4NViNH8m5ivPXB7FMhGuLIAdrJkKcCdMXy818qDl9EiKXNXjeXYjExrnazR8Pc8Xwi9QUQvPx9KlRwuJmjO3LJpCTKVRm4ch4A0oVZNABIe5WLB+WNm7soZEdAfRUQGtwh1ASU6kesPGz590IxxV9oWMGjSWQyHC8V5QTqLgab5Jubq8t5ZIaeh3c6zRlNAmj6AhhGtPuvbcAjsgsIRxcZb86D1cMfTat7ef/3+U2Rx8IibbLafiVe78tLEAZY3irdiMmjqkK1h6zMK/4OkehJU8VTHuExpAPebdeAx3v4qW09eleX/BIDPn+KU4G66TFX9Ndc+zatRCee9z3a406k1MZ1kA+0gp9n1QBAc2cPuxUGjlIQOTu15tE6BvTlmQ/jTk0XUycbJ+tHOZECMJlJLfQkj1JA5osZQhHcQkp7T/DfcbUy6xpOUVRzAZ83shVfKJjA894oZm4kvBPJIkiw1+ohguD+f6eKE8pily+2b68lDqQ5blMaSQrd1hgzitm4gkeZLtQobtQwUhB+eczhZTXNow0N/amqaFQ1+QJTecbevsakyh22p+pr2Ud858JU1zOD3HUVcAS/YqRO9ZcYnbnhbZWcqv/jdBImu1+wIswZeLYcy/ryiTpYtYUzfjHLTaxTLMWIIEoXQRlmV2I/I7QYXxG+KSA1MgmwaLgtsgCxtag/EeC0Etkph2JEepF93y1T5awhbkOSzNy+V/4Vsfybd2sGE9Atozrrydy2ze0K2uVwb+qVSGKVbGtYjGGZYNzTk3jb41ScFbcdTaHb2G53P8fbpgmy/DtBtzlKQGQ1ND4t+o/VrMwymaEnAzeI0iOhGOo3A9cPSS2cO1W5mLrQTJjdgtxJmtAy8ujkbBMS7ExyfVMKO+qxpDvZfnJ1C+g/ISQIn5J+l930SyIuPkjCV0aDvgfMG4TMItFQoWVcQK306Ubjn8oWDta9PgwFLaCfyQPvD/4jdHpnohMBaXfMwEUKyT2JJkjJ1x6b9qJUB05FwuTU/BlIlXRMuxoJG+OEWHLLuiKE21n7A4+hc62lZc8thsqfY9VotZTnPQCwOtkZMlmZHFWTRyfpLPd5UkizpoO8ssVJhZEXiTVgOR0ynEAFPqDYyqgj7WFtCQmt3Jh/hibl9LaLOH1THzTWdpfQ7fMDUdT4hnbsOeeHY8kA5F3JeFtfxEAiMKriKJDm5xRmuYAd0fhuioGaCJ2kV4IhbZ8cVVml4aKDd6y2WAo7fGr5ttJPfyEL/suRo7wHQPOHk4ghKfPjOv6i/p3oymU/hfwgvlcG8uU7M2oN3iUXCR34rd/WwuLcXKi8TSKEqVcPFtM+0kMNTkDfe2A5IH1ehECPqh/XzaRHh3YhYiXo2O+ppzpnytenf1rsCiM+ab0MyoQyFjQO8FScdbTnSSfvli1uK5cXrgPvybm+HOEOIVEyL7IbwGtML8heJiwNjityBmRVm2nJffh3vcBj+7d/lgIcB8b4Nynb+Ql/uTwan4hl5lI6RE6rhAy0LuHvypxRiNCL3fkTqAlOsPc+b75yi+jr8SdUD8hpFKV485dsEZ5rp+6F8r+dCPvo2+qOtE0sMIMe3+4Y7mFe+h2Zr2L4Wp60qbOvotx5NJoFPKFzYOT6Yi88ZpJXlySq86BZXPfFYS7DR515I3W/4ZNUaNDKGmdiaQtuzUyHrCx/19qeqgw5V8rzKuEM0ydULJtnnaKgM2Bs2DR3/E8NFQaGPLT48Nwr2h+8n5uypxyHoIr5/H94ptMSNX1/15Qf//wGNUUujKtrQEa9okX6Y9ud74L8EDW6pluAtOET2z9I26bnojW03PDyusprrp7i74bsMxrZzeHfDjpdE4dHh4eEFX6LUnZ9NeqbA";
+
+        private static string FxCss(string fg, string heat, bool dark)
+        {
+            return ""
+                + "body.fx-hide #t{-webkit-text-fill-color:transparent}"
+                + "#fx{position:fixed;left:0;top:0;right:0;bottom:0;pointer-events:none;z-index:20;overflow:hidden;font-size:14px;color:" + fg + ";}"
+                + "#mir{position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;}"
+                + "#fx .art{position:absolute;left:0;top:0;width:0;height:0;pointer-events:none;user-select:none;z-index:20;font-size:14px;color:" + fg + ";}"
+                + "#fx .txt{width:auto;height:auto;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal;box-sizing:border-box;padding:10px 2px 0 2px;font-family:'Microsoft YaHei UI','Microsoft YaHei',sans-serif;font-size:14px;line-height:22px;letter-spacing:normal;word-spacing:normal;text-align:left;text-indent:0;text-transform:none;tab-size:8;font-weight:400;font-style:normal;}"
+                + ":root{--mdur:800ms;--heat:" + heat + ";}"
+                + ".sizzle{animation:sear calc(var(--mdur) * .5) linear;animation-delay:calc((7 - var(--midx)) * var(--mdur) * .05)}"
+                + "@keyframes sear{0%,to{text-shadow:0 0 0 transparent}10%,68%{color:var(--heat);text-shadow:0 0 8px var(--heat);animation-timing-function:ease-out}}"
+                + ".steam{position:absolute}"
+                + ".steam>span{background:var(--heat);opacity:.8;width:10px;height:13px;display:block;transform:translate(-50%,-1.05em);mask:url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA3IDkiIGZpbGw9Im5vbmUiPgogIDxwYXRoIGQ9Ik0zIDhDNyA1IDAgNCA0IDEiIHN0cm9rZT0iYmxhY2siIHN0cm9rZS13aWR0aD0iMS4yNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+Cjwvc3ZnPgo=) 50%/contain no-repeat;animation:steam var(--mdur) linear both}"
+                + "@keyframes steam{0%{opacity:0;transform:translate(-50%,-.65em) scaleY(.3)}38%{opacity:.9;transform:translate(-50%,-1.1em)}to{opacity:0;transform:translate(calc(1px - 50%),-1.6em)}}"
+                + ".pointer{position:absolute;--touch:9px;--press:-3px;--aim:0deg;height:0}"
+                + ".pointer:nth-child(2n){--touch:-8px;--press:3px;--aim:-180deg}"
+                + ".pointer:first-child{--arc:-10px 13px}.pointer:nth-child(2){--arc:-7px 1px}.pointer:nth-child(3){--arc:-6px 4px}.pointer:nth-child(4){--arc:8px 0px}.pointer:nth-child(5){--arc:0 19px}.pointer:nth-child(6){--arc:-10px 2px}.pointer:nth-child(7){--arc:13px 8px}"
+                + ".pointer>span{display:block;translate:0 var(--touch);animation:deploy var(--mdur) linear both}"
+                + ".pointer>span:before,.pointer>span:after{content:'';background:" + fg + ";transform-origin:0 0;rotate:var(--aim);position:absolute;top:0;left:0}"
+                + ".pointer>span:before{width:10px;height:13px;mask:url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI3IiBoZWlnaHQ9IjkiIHZpZXdCb3g9IjAgMCA3IDkiPgogIDxwYXRoIGQ9Ik0wIDAgNyA1SDMuOEw1LjQgOC4yIDMuOCA5IDIuMiA2IDAgOFoiLz4KPC9zdmc+Cg==) 0 0/100% 100% no-repeat;animation:aim var(--mdur) ease-in-out both}"
+                + ".pointer>span:after{opacity:0;width:6px;height:8px;transform:translate(-100%);mask:url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0IiBoZWlnaHQ9IjUiIHZpZXdCb3g9IjAgMCA0IDUiPgogIDxwYXRoIGQ9Ik0wIDFoMnYxSDBaIE0wLjY1IDMuNjVsMS41IC0xLjUgLjcgLjcgLTEuNSAxLjVaIi8+Cjwvc3ZnPgo=) 0 0/100% 100% no-repeat;animation:click var(--mdur) ease-out both}"
+                + "@keyframes deploy{0%,7%{animation-timing-function:cubic-bezier(.25,.6,.55,1);translate:100% .44em}50%,73%,to{translate:0 var(--touch)}57%,63%{translate:0 calc(var(--touch) + var(--press))}}"
+                + "@keyframes aim{0%,to{opacity:0}7%,86%{opacity:1}0%{scale:.65}0%,7%{translate:0;rotate:0deg}7%{scale:1}29%{translate:var(--arc);rotate:calc(.8 * var(--aim))}50%,to{translate:0;rotate:var(--aim)}}"
+                + "@keyframes click{0%,54%{opacity:0;scale:.5}60%{opacity:.8;scale:.85}76%,to{opacity:0;scale:1.25}}"
+                + ".ling{position:absolute;--edge:-1;--run:1.9em;--lag:0;--scuttle-time:calc(var(--mdur) * (1 - var(--lag)));--delay:calc(var(--mdur) * var(--lag));width:22px;height:22px;translate:-50% -50%}"
+                + ".ling:nth-child(odd){scale:-1 1}"
+                + ".ling:nth-child(2){--edge:1;--lag:.21}.ling:nth-child(3){--edge:1;--run:.8em;--lag:.06}.ling:nth-child(4){--run:.55em;--lag:.14}"
+                + ".ling>span{contain:paint;height:100%;translate:calc(var(--run) * .32) calc(var(--edge) * .75em);display:block;animation:scuttle var(--scuttle-time) var(--delay) linear both}"
+                + ".ling>span:before{content:'';background:url(data:image/avif;base64," + FxZerglingB64 + ") 0/100% 100% no-repeat;width:800%;height:100%;display:block;animation:stride var(--scuttle-time) var(--delay) steps(4) both}"
+                + "@keyframes scuttle{0%{translate:0 calc(var(--edge) * .14em);rotate:calc(var(--edge) * 42deg);opacity:0}14%,79%{opacity:1}30%,45%{translate:calc(var(--run) * .32) calc(var(--edge) * .75em);rotate:calc(var(--edge) * 8deg)}69%{translate:calc(var(--run) * .78) calc(var(--edge) * .82em);rotate:calc(var(--edge) * -10deg)}to{translate:var(--run) 0;rotate:calc(var(--edge) * -52deg);opacity:0}}"
+                + "@keyframes stride{0%{translate:0}30%,45%{animation-timing-function:steps(3,end);translate:-50%}86%,to{translate:-87.5%}}"
+                + (dark ? "body.dark .ling{filter:brightness(1.35)}" : "")
+                + "@media (prefers-reduced-motion:reduce){.sizzle{animation:none;color:var(--heat)}.steam>span,.pointer>span,.pointer>span:before,.pointer>span:after,.ling>span,.ling>span:before{animation:none}}";
+        }
+
+        private static string FxJs()
+        {
+            return ""
+                + "var fx=document.getElementById('fx'),mir=document.getElementById('mir');"
+                + "var lastVal='',composing=false,fxTimer=null,fxSnap=null,fxBox=null;"
+                + "function fxClear(){if(fxTimer){clearTimeout(fxTimer);fxTimer=null;}fx.innerHTML='';fxSnap=null;fxBox=null;document.body.classList.remove('fx-hide');}"
+                + "function fxMirror(text,start,phrase){"
+                + "var cs=getComputedStyle(t),st=mir.style,tr=t.getBoundingClientRect();"
+                + "st.position='fixed';st.left=tr.left+'px';st.top=tr.top+'px';st.width=t.clientWidth+'px';st.height='auto';"
+                + "st.visibility='hidden';st.pointerEvents='none';st.boxSizing='border-box';st.border='0';st.margin='0';"
+                + "st.padding=cs.paddingTop+' '+cs.paddingRight+' '+cs.paddingBottom+' '+cs.paddingLeft;"
+                + "st.fontFamily=cs.fontFamily;st.fontSize=cs.fontSize;st.fontWeight=cs.fontWeight;st.lineHeight=cs.lineHeight;"
+                + "st.letterSpacing=cs.letterSpacing;st.tabSize=cs.tabSize;st.whiteSpace='pre-wrap';st.overflowWrap='break-word';st.wordBreak='normal';"
+                + "mir.textContent='';"
+                + "mir.appendChild(document.createTextNode(text.slice(0,start)));"
+                + "var spans=[];"
+                + "for(var i=0;i<phrase.length;i++){var sp=document.createElement('span');sp.textContent=phrase[i];mir.appendChild(sp);spans.push(sp);}"
+                + "mir.appendChild(document.createTextNode(text.slice(start+phrase.length)));"
+                + "var mr=mir.getBoundingClientRect(),ox=tr.left-t.scrollLeft,oy=tr.top-t.scrollTop,out=[];"
+                + "for(var i=0;i<phrase.length;i++){var r=spans[i].getBoundingClientRect();out.push({ch:phrase[i],left:r.left-mr.left+ox,top:r.top-mr.top+oy,right:r.right-mr.left+ox,cy:(r.top+r.bottom)/2-mr.top+oy});}"
+                + "return out;}"
+                + "t.addEventListener('scroll',function(){if(fxBox){var tr=t.getBoundingClientRect();fxBox.style.top=Math.round(tr.top-t.scrollTop)+'px';}});"
+                + "function fxPlay(phrase,endPos){"
+                + "fxClear();"
+                + "var text=t.value,start=endPos-phrase.length;"
+                + "if(start<0||endPos>text.length||text.slice(start,endPos)!==phrase)return;"
+                + "var low=phrase.toLowerCase();"
+                + "var effect=low==='megacook'?'sizzle':(low.indexOf('zerg')===0?'zerg':'swarm');"
+                + "var L=fxMirror(text,start,phrase),letters=[];"
+                + "for(var i=0;i<L.length;i++)if(/\\S/.test(L[i].ch))letters.push(L[i]);"
+                + "var dur=800,r=phrase.search(/\\s/)-1,tr=t.getBoundingClientRect();"
+                + "if(effect==='sizzle'){"
+                + "var box=document.createElement('div');box.className='art txt';"
+                + "box.style.left=Math.round(tr.left)+'px';box.style.top=Math.round(tr.top-t.scrollTop)+'px';box.style.width=t.clientWidth+'px';"
+                + "box.appendChild(document.createTextNode(text.slice(0,start)));"
+                + "var li=0;"
+                + "for(var i=0;i<phrase.length;i++){var ch=phrase[i];if(!/\\S/.test(ch)){box.appendChild(document.createTextNode(ch));continue;}"
+                + "var sp=document.createElement('span');sp.className='sizzle';sp.textContent=ch;sp.style.setProperty('--midx',String(li));sp.style.setProperty('--mdur',dur+'ms');box.appendChild(sp);li++;}"
+                + "var suf=document.createTextNode(text.slice(endPos));box.appendChild(suf);"
+                + "fx.appendChild(box);document.body.classList.add('fx-hide');"
+                + "fxBox=box;fxSnap={start:start,end:start+phrase.length,phrase:phrase,node:suf};"
+                + "var oi=-1;for(var k=0;k<letters.length;k++)if(letters[k].ch.toLowerCase()==='o')oi=k;"
+                + "if(oi>=0){var o=letters[oi],s=document.createElement('div');s.className='art steam';s.style.left=Math.round(o.left)+'px';s.style.top=Math.round(o.cy)+'px';s.appendChild(document.createElement('span'));fx.appendChild(s);}"
+                + "}else if(effect==='zerg'){"
+                + "var idxs=[r,0,letters.length-1,r+1],art=document.createElement('div');art.className='art';"
+                + "for(var k=0;k<idxs.length;k++){var lt=letters[idxs[k]];if(!lt)continue;var ling=document.createElement('div');ling.className='ling';ling.style.left=Math.round(lt.left)+'px';ling.style.top=Math.round(lt.cy)+'px';ling.appendChild(document.createElement('span'));art.appendChild(ling);}"
+                + "fx.appendChild(art);"
+                + "}else{"
+                + "var m=letters[r],tt=letters[letters.length-1],multi=(tt.top-m.cy)>0,art=document.createElement('div');art.className='art';"
+                + "for(var k=0;k<letters.length;k++){var lt=letters[k],rightX=(multi&&k<=r)?m.right:tt.right,w=Math.max(1,rightX-(lt.left+lt.right)/2);var p=document.createElement('div');p.className='pointer';p.style.left=Math.round((lt.left+lt.right)/2)+'px';p.style.top=Math.round(lt.cy)+'px';p.style.width=Math.round(w)+'px';p.appendChild(document.createElement('span'));art.appendChild(p);}"
+                + "fx.appendChild(art);}"
+                + "fxTimer=setTimeout(fxClear,dur+40);}"
+                + "function fxCheck(ins,insStart){"
+                + "var m=/[kt]([^\\p{L}\\p{M}\\p{N}\\p{Cf}_]?)$/iu.exec(ins);if(!m)return;"
+                + "var trail=m[1]||'';"
+                + "var pre=t.value.slice(Math.max(0,insStart-10),insStart)+ins.slice(0,ins.length-trail.length);"
+                + "var h=/(?:^|[^\\p{L}\\p{M}\\p{N}\\p{Cf}_])(megacook|(?:swarm|zerg)[ \\u00a0]it)$/iu.exec(pre);if(!h)return;"
+                + "var caret=insStart+ins.length-trail.length,next=t.value.slice(caret,caret+1);"
+                + "if(next&&/^[\\p{L}\\p{M}\\p{N}\\p{Cf}_]/u.test(next))return;"
+                + "fxPlay(h[1],caret);}"
+                + "function fxInput(ev){"
+                + "if(composing||(ev&&ev.isComposing))return;"
+                + "var v=t.value,ins='',insStart=t.selectionEnd;"
+                + "if(fxSnap){if(v.slice(fxSnap.start,fxSnap.end)===fxSnap.phrase){fxSnap.node.nodeValue=v.slice(fxSnap.end);}else fxClear();}"
+                + "if(v.length>lastVal.length){var p=0;while(p<lastVal.length&&v[p]===lastVal[p])p++;var s=0;while(s<lastVal.length-p&&v[v.length-1-s]===lastVal[lastVal.length-1-s])s++;ins=v.slice(p,v.length-s);insStart=p;}"
+                + "lastVal=v;"
+                + "if(ins)fxCheck(ins,insStart);}"
+                + "t.addEventListener('compositionstart',function(){composing=true;});"
+                + "t.addEventListener('compositionend',function(){composing=false;fxInput();});";
+        }
         private void Fire(bool accelerated)
         {
             if (!Busy && !accelerated && (_text.Trim().Length > 0 || _images.Count > 0) && planeState != 1)
@@ -2740,7 +2881,7 @@ namespace HalcyonDesktop
             base.OnLayout(e);
             if (web == null) return;
             var fr = FrameRect();
-            // 对齐 DSH 卡片几何：文本区在上，控件行贴底；主按钮 34px 圆、距右/底各 8，推理等级 28px 高、与主按钮间距 12
+            // 文本区占左侧全部竖向空间（宽仍止于推理胶囊左 12px）；右下角保留推理等级胶囊与主按钮（距右/底各 8，间距 12）
             _sendRect = new Rectangle(fr.Right - SendRightPad - SendSize, fr.Bottom - SendBottomPad - SendSize, SendSize, SendSize);
             int pillRight = _sendRect.X - CtrlGap;
             _reasonRect = new Rectangle(pillRight - ReasonW, _sendRect.Y + (SendSize - ReasonH) / 2, ReasonW, ReasonH);
@@ -3223,7 +3364,28 @@ namespace HalcyonDesktop
         }
     }
 
-    public class ScrollPanel : Panel
+    // 滚轮增量换算：标准滚轮一格 = 120；远程控制软件（AweSun 等）的虚拟轮盘与触控板会发送 120 以下的小增量，
+    // 按 delta/120 整数除法会得到 0 导致完全滚不动；这里按比例换算并累计小数余量，小增量连续发也能平滑滚动。
+    static class WheelUtil
+    {
+        public static int Px(int delta, int stepPx, ref double carry)
+        {
+            if (delta == 0) return 0;
+            double acc = carry + delta * stepPx / 120.0;
+            int px = (int)Math.Truncate(acc);
+            carry = acc - px;
+            if (Math.Abs(carry) > 120.0) carry = 0;
+            return px;
+        }
+    }
+
+    // 可由 WheelRouter 按鼠标位置直接投递滚轮事件的控件（不必等它拿到键盘焦点）
+    interface IWheelTarget
+    {
+        bool WheelAt(Point clientPoint, int delta);
+    }
+
+    public class ScrollPanel : Panel, IWheelTarget
     {
         protected int scrollY = 0;
         protected int contentHeight = 0;
@@ -3292,9 +3454,20 @@ namespace HalcyonDesktop
             }
         }
 
+        private double wheelCarry = 0;
+
+        protected virtual bool HandleWheel(Point clientPoint, int delta)
+        {
+            int px = WheelUtil.Px(delta, 72, ref wheelCarry);
+            if (px != 0) ScrollBy(-px);
+            return true;
+        }
+
+        public bool WheelAt(Point clientPoint, int delta) { return HandleWheel(clientPoint, delta); }
+
         protected override void OnMouseWheel(MouseEventArgs e)
         {
-            ScrollBy(-(e.Delta / 120) * 72);
+            HandleWheel(e.Location, e.Delta);
             base.OnMouseWheel(e);
         }
 
@@ -3482,7 +3655,6 @@ namespace HalcyonDesktop
         // 对话字体是否覆盖工作模式的 AI 消息正文；默认关闭，关闭时工作模式 AI 使用默认字体家族，但字号仍跟随对话字号
         private bool overrideDshAiFont = false;
         private Font dshAiFont = new Font("Microsoft YaHei UI", 10F);
-        private readonly Font tsFont = new Font("Microsoft YaHei UI", 7.5F);
         private readonly Font labelFont = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Bold);
         private readonly Font labelTimeFont = new Font("Microsoft YaHei UI", 7.5F);
         private readonly Font emptyTitle = new Font("Microsoft YaHei UI", 18F, FontStyle.Bold);
@@ -3495,6 +3667,7 @@ namespace HalcyonDesktop
         private readonly Font thinkFont = new Font("Microsoft YaHei UI", 9F);
         private readonly Font thinkLabelFont = new Font("Microsoft YaHei UI", 8.5F);
         private readonly Font thinkBodyFont = new Font("Microsoft YaHei UI", 9F);
+        private readonly Font codeFont = new Font("Consolas", 9F);
         private readonly Dictionary<string, bool> thinkOpen = new Dictionary<string, bool>();
         private string thinkHoverKey = null;
         // 复制按钮与实时状态动画（参考 ui-moments 的 Copy Button 与加载动效）
@@ -3534,6 +3707,16 @@ namespace HalcyonDesktop
         private int selAOff = 0;
         private int selBOff = 0;
         private bool selDragging = false;
+        // 拖拽选择自动滚动：记录最后指针位置，拖到可视区上/下边缘（或拖出可视区外）时逐帧滚动并限速
+        private Point selDragPoint = Point.Empty;
+        private string selAutoKey = null;
+        private double selAutoCarry = 0;
+        private long selAutoLastAt = 0;
+        private const int SelScrollEdge = 26;         // 边缘感应带宽度（px）
+        private const int SelScrollRampPx = 96;       // 越过边缘后速度从最慢升到最快的距离
+        private const double SelScrollMinSpeed = 70;  // 最慢速度（px/s）
+        private const double SelScrollMaxSpeed = 460; // 最快速度（px/s），速度上限
+        private const int SelScrollMaxStep = 18;      // 单帧位移上限（px），限制速度
         private ContextMenuStrip selMenu;
         private const int PadX = 28;
         private const int ColMax = 860;
@@ -3542,7 +3725,6 @@ namespace HalcyonDesktop
         private const int SegGap = 10;
         private const int TimeH = 20;
         private const int LabelH = 20; // 气泡模式 AI 名字/绿点标签行高度
-        private const int FooterH = 20; // 气泡模式 AI 气泡下方留给复制按钮的行高
         private const TextFormatFlags TF = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPadding;
 
         // 消息显示方式：bubble = 气泡样式（QQ 分段）; dsh = 无气泡直排
@@ -3554,6 +3736,70 @@ namespace HalcyonDesktop
         private string foldedReplies = "all"; // all | final
         private readonly Dictionary<string, bool> turnOpen = new Dictionary<string, bool>();
         private readonly Dictionary<string, bool> groupOpen = new Dictionary<string, bool>();
+        private readonly Dictionary<string, bool> stepOpen = new Dictionary<string, bool>();
+
+        // ===== DSH 展示策略（对齐 dsh-client-ui-chat/presentation-policy.ts） =====
+        // 简洁：无实时详情、无已结算思考预览；标准：实时详情 + 预览；详细：同标准，但运行中隐藏组头直接显示正文；
+        // 完全展开：不折叠整轮、无组头、全部平铺（实时详情关闭）。
+        private bool P_FoldCompletedTurns { get { return transcriptView != "verbose"; } }
+        private bool P_LiveProcessDetail { get { return transcriptView == "standard" || transcriptView == "detailed"; } }
+        // 流式聚焦增强：标准/详细/完全展开都启用运行中逐字揭示与工具行自动展开（简洁模式保持极简不展开）
+        private bool P_LiveAutoDetail { get { return transcriptView == "standard" || transcriptView == "detailed" || transcriptView == "verbose"; } }
+        private bool P_SettledReasoningPreview { get { return transcriptView != "compact"; } }
+
+        // 限高组正文（DSH: max-height min(400px, 50vh)，内部滚动 + 上下 24px 渐隐）
+        private class GroupClip
+        {
+            public string Key;
+            public int Y;          // 组正文顶部（内容坐标）
+            public int H;          // 可见高度（限高）
+            public int ContentH;   // 正文自然高度
+            public int Scroll;     // 组内滚动偏移
+            public bool Follow;    // 是否跟随底部增长（运行中的组）
+            public bool Live;
+        }
+        private readonly List<GroupClip> groupClips = new List<GroupClip>();
+        private readonly Dictionary<string, int> groupScroll = new Dictionary<string, int>();
+        private readonly Dictionary<string, bool> groupFollow = new Dictionary<string, bool>();
+        // 思考正文（Kind==3）自己的可视区滚动：限高后鼠标在正文上滚轮只滚正文，不带动限高组/外层
+        private readonly Dictionary<string, int> reasonBodyScroll = new Dictionary<string, int>();
+        private readonly Dictionary<string, int> reasonBodyMax = new Dictionary<string, int>();
+        private double reasonBodyWheelCarry = 0;
+        // 运行中组头标题最短保留 150ms（对齐 DSH PROCESS_TITLE_MINIMUM_MS）
+        private readonly Dictionary<string, string> liveTitleShown = new Dictionary<string, string>();
+        private readonly Dictionary<string, long> liveTitleShownAt = new Dictionary<string, long>();
+        private const int GroupCapMax = 400;
+        private const int GroupCapFade = 24;
+
+        // ===== 流式聚焦增强（增量，借鉴 dsh-stream-focus 思路的 GDI+ 实现） =====
+        // 思考正文逐字揭示：按经过时间归一化推进，单帧间隔过大视为丢帧并退回完整文本
+        private const int RevealRateReasoning = 85;      // 思考正文揭示速度（字/秒）
+        private const int RevealRateText = 70;           // 正文打字机基础速度（字/秒）
+        private const double RevealDropGapMs = 120;      // 单帧间隔超过此值按丢帧处理
+        private readonly Dictionary<string, int> revealShown = new Dictionary<string, int>();
+        private readonly Dictionary<string, long> revealLastAt = new Dictionary<string, long>();
+        private readonly Dictionary<string, double> revealCarry = new Dictionary<string, double>();
+        private readonly HashSet<string> liveReasonKeys = new HashSet<string>();
+        private long liveRevealLastAt = 0;
+        private double liveRevealCarry = 0;
+        private int liveBuiltShown = 0;
+        private long liveBuiltAt = 0;
+        // 运行中组窗口：峰值高度（只增不减）+ 180ms 高度过渡
+        private const int GroupAnimMs = 180;
+        private readonly Dictionary<string, int> groupPeakH = new Dictionary<string, int>();
+        private readonly Dictionary<string, int> groupAnimFrom = new Dictionary<string, int>();
+        private readonly Dictionary<string, int> groupAnimTo = new Dictionary<string, int>();
+        private readonly Dictionary<string, int> groupAnimCur = new Dictionary<string, int>();
+        private readonly Dictionary<string, long> groupAnimStart = new Dictionary<string, long>();
+        private bool groupAnimPending = false;
+        // 行级展开/收起动画：自动开合 180ms 高度 + 透明度；手动点击即时切换（不进动画）
+        private const int RowAnimMs = 180;
+        private class RowAnimState { public int FromH; public int ToH; public int CurH; public long StartAt; }
+        private readonly Dictionary<string, RowAnimState> rowAnim = new Dictionary<string, RowAnimState>();
+        private readonly HashSet<string> rowAnimSeen = new HashSet<string>();
+        private readonly Dictionary<string, StepRowLayout> stepDetailCache = new Dictionary<string, StepRowLayout>();
+        private readonly HashSet<string> stepCacheSeen = new HashSet<string>();
+        private bool rowAnimPending = false;
 
         public void SetPresentation(string view, string timing, string folded)
         {
@@ -3561,15 +3807,91 @@ namespace HalcyonDesktop
             if (timing != "next-input") timing = "completion";
             if (folded != "final") folded = "all";
             if (view == transcriptView && timing == collapseTiming && folded == foldedReplies) return;
+            var anchor = CaptureAnchor();
             transcriptView = view;
             collapseTiming = timing;
             foldedReplies = folded;
-            // 切换展示策略后回到该策略的默认展开状态，避免旧的手动展开/收起状态串档
-            turnOpen.Clear();
-            groupOpen.Clear();
-            thinkOpen.Clear();
+            // DSH：切换展示模式只改可见性与默认折叠策略，保留用户手动展开的组/思考/工具选择
+            // （未手动操作过的项没有字典记录，会自然落到新策略的默认值）
+            groupScroll.Clear();
+            groupFollow.Clear();
+            reasonBodyScroll.Clear();
+            reasonBodyMax.Clear();
+            rowAnim.Clear();
+            stepDetailCache.Clear();
+            rowAnimPending = false;
             Recalc();
+            ApplyAnchor(anchor);
             Invalidate();
+        }
+
+        // 切换聊天模式 / 工作模式（或工作模式展示档位）时保留滚动位置：
+        // 以视口顶部所在（或之后最近）的「事件块」为锚点，记录块内偏移，重排后按同一事件滚回去
+        private struct ScrollAnchor
+        {
+            public string Id;     // 事件前缀（ThinkKey(ev)），跨模式一致
+            public int Offset;    // 视口顶部相对锚点块顶部的偏移（可为负：锚点块在视口下方）
+            public int AbsY;      // 切换前的绝对滚动位置（找不到锚点时的兜底）
+            public bool Bottom;   // 切换前就在底部：切完保持底部
+        }
+
+        private static string AnchorId(Block b)
+        {
+            string s = b.SelId;
+            if (string.IsNullOrEmpty(s)) return null;
+            int p = s.LastIndexOf('|');
+            if (p <= 0) return null;
+            string pre = s.Substring(0, p);
+            // 思考正文 R: / 步骤 ST: / 完全展开 VR:、VS: 只在工作模式存在，气泡模式没有对应块，不参与跨模式锚定
+            if (pre.StartsWith("R:") || pre.StartsWith("ST:") || pre.StartsWith("VR:") || pre.StartsWith("VS:")) return null;
+            return pre;
+        }
+
+        private ScrollAnchor CaptureAnchor()
+        {
+            var a = new ScrollAnchor { Id = null, Offset = 0, AbsY = scrollY, Bottom = AtBottom() };
+            if (blocks.Count == 0) return a;
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                var b = blocks[i];
+                if (b.Y + b.H <= scrollY + 1) continue;
+                string id = AnchorId(b);
+                if (id == null) continue;
+                a.Id = id;
+                a.Offset = scrollY - b.Y;
+                return a;
+            }
+            // 视口内没有事件块（例如停在很长过程组的中间）：往前找最近的事件块
+            for (int i = blocks.Count - 1; i >= 0; i--)
+            {
+                var b = blocks[i];
+                if (b.Y > scrollY) continue;
+                string id = AnchorId(b);
+                if (id == null) continue;
+                a.Id = id;
+                a.Offset = scrollY - b.Y;
+                return a;
+            }
+            return a;
+        }
+
+        private void ApplyAnchor(ScrollAnchor a)
+        {
+            if (a.Bottom) { ScrollToBottom(); return; }
+            if (!string.IsNullOrEmpty(a.Id))
+            {
+                for (int i = 0; i < blocks.Count; i++)
+                {
+                    if (AnchorId(blocks[i]) == a.Id)
+                    {
+                        scrollY = blocks[i].Y + a.Offset;
+                        ClampScroll();
+                        return;
+                    }
+                }
+            }
+            scrollY = a.AbsY;
+            ClampScroll();
         }
 
         private class Block
@@ -3587,6 +3909,17 @@ namespace HalcyonDesktop
             public long ThinkMs;
             public int StepCount;
             public List<TraceStep> Steps;
+            public List<StepRowLayout> StepRows;
+            public string Preview;            // 思考行折叠时标题后的首行预览（DSH settled/running reasoning preview）
+            public string IconKind;           // 过程组/工具行左侧活动类别图标（read/commands/thinking…）
+            public int ClipId = -1;           // 所属限高组正文（groupClips 下标），-1 表示不限高
+            public long StartMs;              // 运行状态行：本轮开始时间（unix ms）
+            public string StatusHead;         // 运行状态行前缀：等待响应中 / 深度求索中
+            public int RevealChars = -1;      // 流式思考正文：当前已揭示字符数（-1 表示完整显示）
+            public int ClipH = -1;            // 行级动画：只绘制块内前 ClipH 像素（-1 表示不裁剪）
+            public int FullH = -1;            // 思考正文：完整内容高度（> H 时正文自己可滚，H 为可视区高度）
+            public float AnimAlpha = 1f;      // 行级动画：透明度（1 为不透明）
+            public bool Foldable;             // 整轮控件行是否可收起（无过程内容 / 运行中 / 插话轮次不可收起）
             public string SelId;
             public List<TextLine> Lines;
             public Font Font;
@@ -3626,10 +3959,26 @@ namespace HalcyonDesktop
             animTimer.Tick += delegate
             {
                 long now = NowMs();
+                StepSelAutoScroll(now);
                 if (copyAnimKey != null && now - copyAnimAt > CopyDoneMs) { copyAnimKey = null; copyAnimAt = 0; }
                 if (copyFadeKey != null && now - copyFadeAt > CopyLeaveDelayMs + CopyAnimMs + 20) { copyFadeKey = null; copyFadeAt = 0; }
                 bool hoverFading = copyHoverKey != null && now - copyHoverAt < CopyHoverDelayMs + CopyAnimMs + 20;
-                if (!AnyLive() && copyAnimKey == null && copyFadeKey == null && !hoverFading) animTimer.Stop();
+                // 流式聚焦增强：思考正文逐字揭示（直接改块字段，不触发重排）；正文打字机按节流重排
+                StepReveal(now);
+                if (liveShown != liveBuiltShown && now - liveBuiltAt >= 45)
+                {
+                    bool stickLive = AtBottom();
+                    BuildShown();
+                    if (stickLive) ScrollToBottom();
+                }
+                // 组窗口 / 行级高度过渡：动画期间逐帧重排（保持底部跟随）
+                if (groupAnimPending || rowAnimPending)
+                {
+                    bool stickAnim = AtBottom();
+                    Recalc();
+                    if (stickAnim) ScrollToBottom();
+                }
+                if (!AnyLive() && copyAnimKey == null && copyFadeKey == null && !hoverFading && !groupAnimPending && !rowAnimPending && liveShown >= liveFull.Length && !selDragging) animTimer.Stop();
                 Invalidate();
             };
         }
@@ -3645,7 +3994,8 @@ namespace HalcyonDesktop
             if (animTimer == null) return;
             long now = NowMs();
             bool hoverFading = copyHoverKey != null && now - copyHoverAt < CopyHoverDelayMs + CopyAnimMs + 20;
-            bool need = AnyLive() || copyAnimKey != null || copyFadeKey != null || hoverFading;
+            bool need = AnyLive() || copyAnimKey != null || copyFadeKey != null || hoverFading
+                || groupAnimPending || rowAnimPending || liveShown < liveFull.Length || selDragging;
             if (need) { if (!animTimer.Enabled) animTimer.Start(); }
             else if (animTimer.Enabled) animTimer.Stop();
         }
@@ -3653,8 +4003,10 @@ namespace HalcyonDesktop
         public void SetDsh(bool dsh)
         {
             if (DshMode == dsh) return;
+            var anchor = CaptureAnchor();
             DshMode = dsh;
             Recalc();
+            ApplyAnchor(anchor);
             Invalidate();
         }
 
@@ -3837,7 +4189,7 @@ namespace HalcyonDesktop
             // 半截回复逐字放出来：live 文本一次来一截，这里攒着按 tick 慢慢追
             string live = "";
             if (list.Count > 0 && IsLiveEv(list[list.Count - 1])) live = list[list.Count - 1].text ?? "";
-            if (live.Length < liveShown) liveShown = 0;      // 新一轮，重头打
+            if (live.Length < liveShown) { liveShown = 0; liveRevealLastAt = 0; liveRevealCarry = 0; }      // 新一轮，重头打
             liveFull = live;
             if (liveShown > liveFull.Length) liveShown = liveFull.Length;
             BuildShown();
@@ -3855,29 +4207,267 @@ namespace HalcyonDesktop
                 int k = Math.Min(liveShown, full.Length);
                 shown[shown.Count - 1] = new Evt
                 {
-                    role = ev.role, ts = ev.ts, id = ev.id,
-                    thinkMs = ev.thinkMs, steps = ev.steps, reasoning = ev.reasoning,
-                    personaId = ev.personaId, personaName = ev.personaName,
+                    role = ev.role, ts = ev.ts, id = ev.id, replyTs = ev.replyTs,
+                    thinkMs = ev.thinkMs, steps = ev.steps, reasoning = ev.reasoning, reasonParts = ev.reasonParts,
+                    interimParts = ev.interimParts,
+                    personaId = ev.personaId, personaName = ev.personaName, liveStatus = ev.liveStatus,
                     text = k < full.Length ? full.Substring(0, k) + "▍" : full.Substring(0, k)
                 };
             }
             events = shown;
             Recalc();
+            liveBuiltShown = liveShown;
+            liveBuiltAt = NowMs();
             SyncAnimTimer();
         }
 
         // 每 250ms 由 ChatPage 调一次；还在往外放字就返回 true
         public bool TickLive()
         {
-            if (liveShown >= liveFull.Length) return false;
-            int diff = liveFull.Length - liveShown;
-            int step = diff > 24 ? diff / 4 : Math.Max(1, diff / 3 + 1);
-            liveShown = Math.Min(liveFull.Length, liveShown + Math.Max(1, step));
-            bool stick = AtBottom();
-            BuildShown();
-            if (stick) ScrollToBottom();
-            Invalidate();
-            return true;
+            long now = NowMs();
+            StepReveal(now);
+            if (liveShown != liveBuiltShown)
+            {
+                bool stick = AtBottom();
+                BuildShown();
+                if (stick) ScrollToBottom();
+                Invalidate();
+            }
+            return liveShown < liveFull.Length;
+        }
+
+        // ===== 流式聚焦增强：时间归一化揭示（思考正文 + 正文打字机） =====
+        // 帧率无关：每帧按经过时间推进应揭示的字符数；单帧间隔过大（连续丢帧）直接落到完整文本。
+        private void StepReveal(long now)
+        {
+            // 正文打字机（liveShown / liveFull）
+            if (liveShown < liveFull.Length)
+            {
+                if (liveRevealLastAt <= 0) { liveRevealLastAt = now; liveRevealCarry = 0; }
+                double dt = (now - liveRevealLastAt) / 1000.0;
+                liveRevealLastAt = now;
+                if (dt > RevealDropGapMs / 1000.0)
+                {
+                    liveShown = liveFull.Length;
+                    liveRevealCarry = 0;
+                }
+                else if (dt > 0)
+                {
+                    int backlog = liveFull.Length - liveShown;
+                    double rate = RevealRateText + Math.Min(260, backlog * 2.0);
+                    liveRevealCarry += dt * rate;
+                    int n = (int)liveRevealCarry;
+                    if (n > 0)
+                    {
+                        liveRevealCarry -= n;
+                        liveShown = Math.Min(liveFull.Length, liveShown + n);
+                    }
+                }
+            }
+            else
+            {
+                liveRevealLastAt = 0;
+                liveRevealCarry = 0;
+            }
+
+            // 思考正文逐字揭示：只改块的 RevealChars 字段，由 DrawSelectable 按前缀绘制，不触发重排
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                var b = blocks[i];
+                if (b.Kind != 3 || !b.Live || string.IsNullOrEmpty(b.Key)) continue;
+                string txt = b.Text ?? "";
+                int full = txt.Length;
+                if (full == 0) continue;
+                int shown;
+                if (!revealShown.TryGetValue(b.Key, out shown))
+                {
+                    shown = 0;
+                    revealShown[b.Key] = 0;
+                    revealLastAt[b.Key] = now;
+                    revealCarry[b.Key] = 0;
+                }
+                long last;
+                if (!revealLastAt.TryGetValue(b.Key, out last)) { last = now; revealLastAt[b.Key] = now; }
+                double carry;
+                if (!revealCarry.TryGetValue(b.Key, out carry)) carry = 0;
+                double dtR = (now - last) / 1000.0;
+                revealLastAt[b.Key] = now;
+                if (dtR > RevealDropGapMs / 1000.0)
+                {
+                    shown = full;
+                    carry = 0;
+                }
+                else
+                {
+                    if (shown > full) shown = full;
+                    int backlog = full - shown;
+                    if (backlog > 0 && dtR > 0)
+                    {
+                        double rate = RevealRateReasoning + Math.Min(320, backlog * 2.5);
+                        carry += dtR * rate;
+                        int n = (int)carry;
+                        if (n > 0)
+                        {
+                            carry -= n;
+                            shown = Math.Min(full, shown + n);
+                        }
+                    }
+                }
+                revealShown[b.Key] = shown;
+                revealCarry[b.Key] = carry;
+                b.RevealChars = shown < full ? shown : -1;
+            }
+        }
+
+        private void PruneRevealState()
+        {
+            if (revealShown.Count == 0) return;
+            var dead = new List<string>();
+            foreach (var k in revealShown.Keys) if (!liveReasonKeys.Contains(k)) dead.Add(k);
+            foreach (var k in dead)
+            {
+                revealShown.Remove(k);
+                revealLastAt.Remove(k);
+                revealCarry.Remove(k);
+            }
+        }
+
+        // 组窗口高度过渡：目标变化时从当前显示高度缓出到新目标（180ms），并标记动画期间继续重排
+        private int StepGroupHeight(string key, int targetH)
+        {
+            int to, from, cur;
+            long st;
+            if (!groupAnimTo.TryGetValue(key, out to) || to != targetH)
+            {
+                if (!groupAnimCur.TryGetValue(key, out cur)) cur = targetH;
+                groupAnimFrom[key] = cur;
+                groupAnimTo[key] = targetH;
+                groupAnimCur[key] = cur;
+                groupAnimStart[key] = NowMs();
+                if (cur != targetH) groupAnimPending = true;
+                return cur;
+            }
+            if (!groupAnimFrom.TryGetValue(key, out from)) from = targetH;
+            if (!groupAnimStart.TryGetValue(key, out st)) st = 0;
+            if (!groupAnimCur.TryGetValue(key, out cur)) cur = from;
+            float t = st <= 0 ? 1f : (NowMs() - st) / (float)GroupAnimMs;
+            if (t >= 1f)
+            {
+                groupAnimCur[key] = targetH;
+                return targetH;
+            }
+            if (t < 0f) t = 0f;
+            float e = 1f - (1f - t) * (1f - t);
+            int h = (int)Math.Round(from + (targetH - from) * e);
+            if (h < 1) h = 1;
+            groupAnimCur[key] = h;
+            groupAnimPending = true;
+            return h;
+        }
+
+        private void ClearGroupAnim(string key)
+        {
+            groupAnimFrom.Remove(key);
+            groupAnimTo.Remove(key);
+            groupAnimCur.Remove(key);
+            groupAnimStart.Remove(key);
+        }
+
+        // 行级高度动画：返回当前应占的高度，alpha 为同步透明度。
+        // 只在「关闭 ↔ 展开」之间做 180ms 过渡；已经展开后内容继续变高（流式追加行）直接跟随，不重复动画。
+        private int StepRowAnim(string key, int targetH, bool animate, out float alpha)
+        {
+            alpha = 1f;
+            if (!animate)
+            {
+                rowAnim.Remove(key);
+                rowAnimSeen.Add(key);
+                return targetH;
+            }
+            rowAnimSeen.Add(key);
+            RowAnimState st;
+            if (!rowAnim.TryGetValue(key, out st))
+            {
+                if (targetH <= 0) return 0;
+                st = new RowAnimState { FromH = 0, ToH = targetH, CurH = 0, StartAt = NowMs() };
+                rowAnim[key] = st;
+                rowAnimPending = true;
+                alpha = 0f;
+                return 0;
+            }
+            if (st.ToH != targetH)
+            {
+                if (st.ToH > 0 && targetH > 0)
+                {
+                    // 已展开、只是内容变高/变矮：直接跟随
+                    st.FromH = targetH; st.ToH = targetH; st.CurH = targetH; st.StartAt = 0;
+                    return targetH;
+                }
+                st.FromH = st.CurH;
+                st.ToH = targetH;
+                st.StartAt = NowMs();
+            }
+            if (st.StartAt <= 0)
+            {
+                alpha = 1f;
+                return st.CurH;
+            }
+            float t = (NowMs() - st.StartAt) / (float)RowAnimMs;
+            if (t >= 1f)
+            {
+                st.CurH = targetH;
+                if (targetH <= 0) { rowAnim.Remove(key); return 0; }
+                alpha = 1f;
+                return targetH;
+            }
+            if (t < 0f) t = 0f;
+            float e = 1f - (1f - t) * (1f - t);
+            int cur = (int)Math.Round(st.FromH + (targetH - st.FromH) * e);
+            if (cur < 0) cur = 0;
+            st.CurH = cur;
+            int full = Math.Max(1, Math.Max(st.FromH, st.ToH));
+            alpha = Math.Min(1f, cur / (float)full);
+            rowAnimPending = true;
+            return cur;
+        }
+
+        private void PruneRowAnim()
+        {
+            if (rowAnim.Count > 0)
+            {
+                var dead = new List<string>();
+                foreach (var k in rowAnim.Keys) if (!rowAnimSeen.Contains(k)) dead.Add(k);
+                foreach (var k in dead) rowAnim.Remove(k);
+            }
+            if (stepDetailCache.Count > 0)
+            {
+                var deadC = new List<string>();
+                foreach (var k in stepDetailCache.Keys) if (!stepCacheSeen.Contains(k)) deadC.Add(k);
+                foreach (var k in deadC) stepDetailCache.Remove(k);
+            }
+        }
+
+        private static bool KeyInTurns(string k, List<TurnInfo> turns)
+        {
+            for (int i = 0; i < turns.Count; i++)
+                if (k.StartsWith(turns[i].Key + "|", StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        private void PruneGroupCaches(List<TurnInfo> turns)
+        {
+            if (groupPeakH.Count > 0)
+            {
+                var deadPeak = new List<string>();
+                foreach (var k in groupPeakH.Keys) if (!KeyInTurns(k, turns)) deadPeak.Add(k);
+                foreach (var k in deadPeak) groupPeakH.Remove(k);
+            }
+            if (groupAnimTo.Count > 0)
+            {
+                var deadAnim = new List<string>();
+                foreach (var k in groupAnimTo.Keys) if (!KeyInTurns(k, turns)) deadAnim.Add(k);
+                foreach (var k in deadAnim) ClearGroupAnim(k);
+            }
         }
 
         private static bool IsLiveEv(Evt ev)
@@ -3890,21 +4480,27 @@ namespace HalcyonDesktop
             return string.IsNullOrEmpty(ev.id) ? ("ts:" + (ev.ts ?? "")) : ev.id;
         }
 
-        private bool IsThinkOpen(Evt ev)
-        {
-            bool v;
-            if (thinkOpen.TryGetValue(ThinkKey(ev), out v)) return v;
-            return false;
-        }
-
         private string HitThink(Point p)
         {
             if (!DshMode) return null;
-            int wy = p.Y + scrollY;
+            int wyRaw = p.Y + scrollY;
             foreach (var b in blocks)
             {
+                GroupClip clip = (b.ClipId >= 0 && b.ClipId < groupClips.Count) ? groupClips[b.ClipId] : null;
+                if (clip != null && (wyRaw < clip.Y || wyRaw >= clip.Y + clip.H)) continue;
+                int wy = wyRaw + (clip != null ? clip.Scroll : 0);
                 if (b.Kind == 1 && b.HasBody && p.X >= b.X - 4 && p.X <= b.X + b.W && wy >= b.Y - 2 && wy <= b.Y + b.H) return b.Key;
-                if ((b.Kind == 6 || b.Kind == 7) && p.X >= b.X - 4 && p.X <= b.X + b.W && wy >= b.Y - 2 && wy <= b.Y + b.H) return b.Key;
+                if (b.Kind == 6 && b.Foldable && p.X >= b.X - 4 && p.X <= b.X + b.W && wy >= b.Y - 2 && wy <= b.Y + b.H) return b.Key;
+                if (b.Kind == 7 && p.X >= b.X - 4 && p.X <= b.X + b.W && wy >= b.Y - 2 && wy <= b.Y + b.H) return b.Key;
+                if (b.Kind == 2 && b.StepRows != null && p.X >= b.X - 6 && p.X <= b.X + b.W + 4)
+                {
+                    foreach (var rl in b.StepRows)
+                    {
+                        if (!rl.Expandable) continue;
+                        int ry = b.Y + rl.RowY;
+                        if (wy >= ry - 2 && wy <= ry + rl.RowH) return rl.Key;
+                    }
+                }
             }
             return null;
         }
@@ -3919,7 +4515,7 @@ namespace HalcyonDesktop
         private string BlockPersonaName(Block b)
         {
             string pname = string.IsNullOrEmpty(b.PersonaName) ? ActivePersonaName : b.PersonaName;
-            if (pname.Length == 0) pname = "助手";
+            if (pname.Length == 0) pname = "伴侣";
             return pname;
         }
 
@@ -3952,8 +4548,21 @@ namespace HalcyonDesktop
             return new Rectangle(b.X + b.W + 8, cy - 10, 20, 20);
         }
 
+        private GroupClip ClipAt(Point p)
+        {
+            if (!DshMode || groupClips.Count == 0) return null;
+            int wy = p.Y + scrollY;
+            for (int i = 0; i < groupClips.Count; i++)
+            {
+                var c = groupClips[i];
+                if (wy >= c.Y && wy < c.Y + c.H) return c;
+            }
+            return null;
+        }
+
         private string HitCopy(Point p)
         {
+            if (ClipAt(p) != null) return null;
             int wy = p.Y + scrollY;
             foreach (var b in blocks)
             {
@@ -3967,6 +4576,7 @@ namespace HalcyonDesktop
         // 悬停在整条消息（气泡 + 标签行 + 下方按钮行）上就算悬停，不需要精确瞄准按钮
         private string HitMsg(Point p)
         {
+            if (ClipAt(p) != null) return null;
             int wy = p.Y + scrollY;
             foreach (var b in blocks)
             {
@@ -4164,7 +4774,7 @@ namespace HalcyonDesktop
         {
             if (b.Lines == null || b.Lines.Count == 0) return 0;
             int lx = px - (b.X + b.TextX);
-            int ly = wy - (b.Y + b.TextY);
+            int ly = wy - (b.Y + b.TextY) + ReasonBodyScrollOf(b);
             TextLine ln = null;
             if (b.Kind == 4)
             {
@@ -4203,20 +4813,26 @@ namespace HalcyonDesktop
         private bool HitText(Point p, out string id, out int off)
         {
             id = null; off = 0;
-            int wy = p.Y + scrollY;
+            int wyRaw = p.Y + scrollY;
             foreach (var b in blocks)
             {
                 if (b.SelId == null || b.Lines == null) continue;
+                GroupClip clip = (DshMode && b.ClipId >= 0 && b.ClipId < groupClips.Count) ? groupClips[b.ClipId] : null;
+                if (clip != null && (wyRaw < clip.Y || wyRaw >= clip.Y + clip.H)) continue;
+                int wy = wyRaw + (clip != null ? clip.Scroll : 0);
                 if (p.X >= b.X && p.X <= b.X + b.W && wy >= b.Y && wy <= b.Y + b.H) { id = b.SelId; off = OffsetAt(b, p.X, wy); return true; }
             }
-            Block near = null; int bestD = int.MaxValue;
+            Block near = null; int bestD = int.MaxValue; int nearWy = 0;
             foreach (var b in blocks)
             {
                 if (b.SelId == null || b.Lines == null) continue;
+                GroupClip clip = (DshMode && b.ClipId >= 0 && b.ClipId < groupClips.Count) ? groupClips[b.ClipId] : null;
+                if (clip != null && (wyRaw < clip.Y || wyRaw >= clip.Y + clip.H)) continue;
+                int wy = wyRaw + (clip != null ? clip.Scroll : 0);
                 int d = wy < b.Y ? b.Y - wy : (wy > b.Y + b.H ? wy - (b.Y + b.H) : 0);
-                if (d < bestD) { bestD = d; near = b; }
+                if (d < bestD) { bestD = d; near = b; nearWy = wy; }
             }
-            if (near != null) { id = near.SelId; off = wy < near.Y ? 0 : (near.Text ?? "").Length; return true; }
+            if (near != null) { id = near.SelId; off = nearWy < near.Y ? 0 : (near.Text ?? "").Length; return true; }
             return false;
         }
 
@@ -4248,22 +4864,30 @@ namespace HalcyonDesktop
             int sy = by + b.TextY;
             if (b.Lines == null)
             {
-                TextRenderer.DrawText(g, b.Text ?? "", font, new Rectangle(sx, sy, Math.Max(10, b.W - b.TextX * 2), Math.Max(10, b.H - b.TextY * 2)), color, TF);
+                TDraw(g, b.Text ?? "", font, new Rectangle(sx, sy, Math.Max(10, b.W - b.TextX * 2), Math.Max(10, b.H - b.TextY * 2)), color, TF);
                 return;
             }
             string text = b.Text ?? "";
             int lh = b.LineH > 0 ? b.LineH : msgLineH;
             int from, to;
             bool hasSel = BlockSelRange(b, out from, out to);
+            int reveal = b.RevealChars;   // 流式思考正文逐字揭示：只绘制前 RevealChars 个字符（-1 为完整）
             for (int i = 0; i < b.Lines.Count; i++)
             {
                 var ln = b.Lines[i];
                 if (ln.DispLen <= 0) continue;
-                string s = text.Substring(ln.Start, ln.DispLen);
+                int take = ln.DispLen;
+                if (reveal >= 0)
+                {
+                    if (ln.Start >= reveal) break;
+                    if (ln.Start + take > reveal) take = reveal - ln.Start;
+                    if (take <= 0) continue;
+                }
+                string s = text.Substring(ln.Start, take);
                 if (hasSel)
                 {
                     int a = Math.Max(from, ln.Start);
-                    int e = Math.Min(to, ln.Start + ln.DispLen);
+                    int e = Math.Min(to, ln.Start + take);
                     if (e > a)
                     {
                         int x1 = sx + ln.X + TextLayouter.Measure(g, s.Substring(0, a - ln.Start), font);
@@ -4272,7 +4896,77 @@ namespace HalcyonDesktop
                             g.FillRectangle(hb, x1, sy + ln.Y + 2, Math.Max(1, x2 - x1), Math.Max(2, lh - 3));
                     }
                 }
-                TextRenderer.DrawText(g, s, font, new Point(sx + ln.X, sy + ln.Y), color, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                TDrawP(g, s, font, new Point(sx + ln.X, sy + ln.Y), color, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        // 思考行标题绘制（展开/收起的「深度思考了 N 秒」标题行）
+        private void DrawReasonHeader(Graphics g, Block b, int by)
+        {
+            bool hov = thinkHoverKey == b.Key;
+            Color cc = hov ? Theme.TextSec : Theme.TextTer;
+            if (b.HasBody)
+            {
+                DrawChevron(g, b.X + 4, by + 11, b.Open, cc, 1.4f);
+            }
+            string label;
+            if (b.Live)
+            {
+                int sec = (int)(b.ThinkMs / 1000);
+                label = sec > 0 ? ("深度思考中 · " + sec + " 秒") : "深度思考中…";
+                if (b.StepCount > 0) label += " · 已行动 " + b.StepCount + " 步";
+            }
+            else
+            {
+                int sec = (int)Math.Round(b.ThinkMs / 1000.0);
+                if (b.ThinkMs > 0 && sec < 1) sec = 1;
+                label = sec > 0 ? ("深度思考了 " + sec + " 秒") : "深度思考";
+                if (b.StepCount > 0) label += " · " + b.StepCount + " 个行动";
+            }
+            int lx = b.HasBody ? b.X + 14 : b.X + 2;
+            if (b.Live) DrawLiveDots(g, lx, by + b.H / 2f, NowMs(), Theme.AccentInk);
+            if (b.Live) lx += 25;
+            var lsz = TextRenderer.MeasureText(label, thinkLabelFont, new Size(10000, 100), TextFormatFlags.NoPadding);
+            TDraw(g, label, thinkLabelFont, new Rectangle(lx, by, Math.Min(lsz.Width + 2, Math.Max(10, b.W - (lx - b.X))), b.H), hov ? Theme.TextPri : (b.Live ? Theme.TextSec : Theme.TextTer),
+                TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            // 折叠预览（DSH：标题后分隔点 + 首行摘要）
+            if (!string.IsNullOrEmpty(b.Preview))
+            {
+                int px = lx + lsz.Width + 12;
+                int pw = b.X + b.W - px;
+                if (pw > 30)
+                {
+                    using (var db = new SolidBrush(Theme.TextTer)) g.FillEllipse(db, px - 7, by + 11, 2, 2);
+                    TDraw(g, b.Preview, thinkLabelFont, new Rectangle(px, by, pw, b.H), Theme.ThinkText,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                }
+            }
+        }
+
+        // 流式聚焦增强：运行中正文的行级底部渐隐 + 末行尾部字符淡入（GDI+ 用背景渐变近似 CSS Highlight 淡入）
+        private void DrawLiveTextTail(Graphics g, Block b, int by)
+        {
+            if (!b.Live || b.Lines == null || b.Lines.Count == 0) return;
+            int lh = b.LineH > 0 ? b.LineH : dshAiLineH;
+            TextLine last = null;
+            for (int i = b.Lines.Count - 1; i >= 0; i--)
+                if (b.Lines[i].DispLen > 0) { last = b.Lines[i]; break; }
+            if (last != null && last.W > 0)
+            {
+                int tail = Math.Min(42, last.W);
+                int x1 = b.X + b.TextX + last.X + last.W - tail;
+                int x2 = b.X + b.TextX + last.X + last.W + 2;
+                int y1 = by + b.TextY + last.Y;
+                var rr = new Rectangle(x1, y1, Math.Max(4, x2 - x1), lh);
+                using (var lg = new LinearGradientBrush(new Rectangle(rr.X - 1, rr.Y, rr.Width + 2, rr.Height), Color.FromArgb(0, Theme.WinBg), Theme.WinBg, LinearGradientMode.Horizontal))
+                    g.FillRectangle(lg, rr);
+            }
+            int bh = Math.Min(14, b.H);
+            if (bh > 2)
+            {
+                var br = new Rectangle(b.X, by + b.H - bh, Math.Max(10, b.W), bh);
+                using (var lg = new LinearGradientBrush(new Rectangle(br.X, br.Y - 1, br.Width, br.Height + 2), Color.FromArgb(0, Theme.WinBg), Theme.WinBg, LinearGradientMode.Vertical))
+                    g.FillRectangle(lg, br);
             }
         }
 
@@ -4512,21 +5206,69 @@ namespace HalcyonDesktop
         {
             public int Type; // 0 思考正文, 1 工具步骤
             public Evt Ev;
+            public List<TraceStep> Steps; // Type == 1 时为本块包含的步骤（可被插话气泡切分）
+            public string text;           // Type == 0 且来自分段思考时为本段文本（null 表示用 Ev.reasoning）
+            public long StartMs;          // 分段思考：本段开始（毫秒时间戳；0 表示没有分段计时，回退整条事件耗时）
+            public long EndMs;            // 分段思考：本段结束（毫秒时间戳；0 表示无法判断）
+            public bool Running;          // 分段思考：本段是否为当前仍在流式输出的那一段（对齐 DSH：仅尾部 running）
         }
 
         private class ProcGroup
         {
             public bool IsReply;
+            public bool IsSteer;        // 插话补充气泡：归入当前轮次，按时间位置混排在过程/回复流中
+            public bool IsInterim;      // 工具前过程正文段：独立正文块（不合并进最终回复、不进折叠过程组）
+            public Evt InterimEv;
+            public Evt SteerEv;
             public Evt ReplyEv;
             public bool IsFinalReply;
             public List<ProcItem> Items = new List<ProcItem>();
             public string Key;
             public int StepCount;
-            public long Ms;
             public bool HasReason;
-            public bool Live;
+            public bool Live;           // 组未结束（运行中）
+            public bool Closed;         // 组已结束（被回复/插话/边界截断，或整轮已结束）
             public string Summary;
-            public string Preview;
+            public LiveStatus Status;   // 实时阶段：有值时组标题用 DSH 式动态文案
+            public List<GroupCat> Cats; // 类别计数（次数降序，同数按首次出现）
+        }
+
+        private class GroupCat
+        {
+            public string Kind;
+            public int Count;
+        }
+
+        // 工具步骤行布局：记住每行位置、展开状态与展开后的详情卡（参数/输出）排版
+        private class StepRowLayout
+        {
+            public int Index;
+            public int RowY;
+            public int RowH = 24;
+            public bool Open;
+            public bool Expandable;   // 有输入或输出才可展开（DSH: preparing 不可展开）
+            public string Key;
+            public int DetailY;
+            public int DetailH;
+            public string DetailText;
+            public List<TextLine> Lines;
+            // DSH ioCard：左右两栏（标签 gutter + 内容），每段独立限高 150px 内部滚动
+            public string InText, OutText;
+            public List<TextLine> InLines, OutLines;
+            public int LabelW;
+            public int InSecH, InViewTop, InViewH, InContentH;
+            public int OutSecTop, OutSecH, OutViewTop, OutViewH, OutContentH;
+            public bool HasIn, HasOut, HasDivider;
+            // DSH 命令终端卡：$ 命令行 + 输出体，限高内部滚动
+            public bool TermCard;
+            public string TermCmd;
+            public List<TextLine> TermLines;
+            public int TermContentH, TermViewH, TermOutTop;
+            public int LineH = 17;
+            public int PromptW;
+            public int AnimH = -1;            // 行级动画：详情卡可见高度（-1 表示完整 DetailH）
+            public float AnimAlpha = 1f;
+            public StepRowLayout Clone() { return (StepRowLayout)MemberwiseClone(); }
         }
 
         private class TurnInfo
@@ -4537,7 +5279,18 @@ namespace HalcyonDesktop
             public bool HasProcess;
             public long Ms;
             public int StepCount;
+            public long StartMs;    // 本轮第一条用户输入的时间（unix ms，0 表示未知）
+            public long MaxMs;      // 本轮所有事件/步骤里最晚的时间（unix ms）
+            public bool HasSteer;   // 首个过程证据之后还有插话输入（DSH：不能整轮折叠）
             public List<Evt> Assistants = new List<Evt>();
+            public long DurMs
+            {
+                get
+                {
+                    if (StartMs <= 0 || MaxMs <= StartMs) return 0;
+                    return Math.Max(1000, MaxMs - StartMs);
+                }
+            }
         }
 
         private bool SettledPreview { get { return transcriptView != "compact"; } }
@@ -4549,7 +5302,8 @@ namespace HalcyonDesktop
             for (int i = 0; i < events.Count; i++)
             {
                 var ev = events[i];
-                bool user = ev.role == "user";
+                // 插话不是新一轮提问（对齐 DSH SteeringMessageNode：归入当前轮次）
+                bool user = ev.role == "user" && !ev.steered;
                 if (user || cur == null)
                 {
                     cur = new TurnInfo();
@@ -4558,13 +5312,28 @@ namespace HalcyonDesktop
                     turns.Add(cur);
                 }
                 cur.End = i + 1;
-                if (user) continue;
+                long ems;
+                if (TryUnixMs(ev.ts, out ems) && ems > cur.MaxMs) cur.MaxMs = ems;
+                if (ev.role == "user" && !ev.steered)
+                {
+                    if (cur.StartMs <= 0 && TryUnixMs(ev.ts, out ems)) cur.StartMs = ems;
+                    continue;
+                }
+                if (ev.role == "user" && ev.steered) cur.HasSteer = true;
                 if (ev.role != "assistant") continue;
                 cur.Assistants.Add(ev);
                 bool hasSteps = ev.steps != null && ev.steps.Count > 0;
-                bool hasReason = !string.IsNullOrEmpty(ev.reasoning);
-                if (hasSteps || hasReason) cur.HasProcess = true;
-                if (hasSteps) cur.StepCount += ev.steps.Count;
+                bool hasReason = !string.IsNullOrEmpty(ev.reasoning) || (ev.reasonParts != null && ev.reasonParts.Count > 0);
+                if (hasSteps || hasReason || (IsLiveEv(ev) && ev.liveStatus != null)) cur.HasProcess = true;
+                if (hasSteps)
+                {
+                    cur.StepCount += ev.steps.Count;
+                    for (int si = 0; si < ev.steps.Count; si++)
+                    {
+                        long sts;
+                        if (ev.steps[si] != null && TryUnixMs(ev.steps[si].ts, out sts) && sts > cur.MaxMs) cur.MaxMs = sts;
+                    }
+                }
                 if (IsLiveEv(ev))
                 {
                     cur.Live = true;
@@ -4607,125 +5376,304 @@ namespace HalcyonDesktop
             return "tools";
         }
 
-        private static string CatPhrase(string cat)
+        // 组元信息（对齐 DSH process-activity.ts）：按 callId 去重统计各工具类别次数，按次数降序、同数保持首次出现顺序
+        private void FillGroupMeta(ProcGroup g, bool closed)
         {
-            switch (cat)
-            {
-                case "read": return "读取文件";
-                case "readImage": return "查看图片";
-                case "search": return "搜索内容";
-                case "write": return "写入文件";
-                case "edit": return "编辑文件";
-                case "commands": return "执行命令";
-                case "code": return "运行代码";
-                case "webSearch": return "搜索网页";
-                case "webFetch": return "读取网页";
-                case "subagents": return "调用子代理";
-                case "plan": return "更新计划";
-                case "questions": return "询问问题";
-                default: return "调用工具";
-            }
-        }
-
-        private static string BuildGroupSummary(ProcGroup g, List<string> cats)
-        {
-            if (cats.Count == 0)
-            {
-                if (g.HasReason) return g.Live ? "正在深度思考" : "深度思考";
-                return g.Live ? "正在处理" : "执行操作";
-            }
-            var parts = new List<string>();
-            for (int i = 0; i < cats.Count; i++) parts.Add(CatPhrase(cats[i]));
-            string joined;
-            if (parts.Count == 1) joined = parts[0];
-            else if (parts.Count == 2 && !g.HasReason) joined = parts[0] + "并" + parts[1];
-            else joined = string.Join("、", parts.ToArray());
-            if (g.Live) return "正在" + joined;
-            return (g.HasReason ? "思考并" : "已") + joined;
-        }
-
-        private void FillGroupMeta(ProcGroup g)
-        {
-            var cats = new List<string>();
-            var seen = new HashSet<Evt>();
-            bool anyLive = false;
+            g.Closed = closed;
+            g.Live = !closed;
+            g.StepCount = 0;
+            g.HasReason = false;
+            var cats = new List<GroupCat>();
+            var seenIds = new HashSet<string>();
             foreach (var it in g.Items)
             {
-                var ev = it.Ev;
                 if (it.Type == 0) g.HasReason = true;
-                if (IsLiveEv(ev)) anyLive = true;
-                if (it.Type == 1)
+                if (it.Type != 1) continue;
+                var sl = it.Steps ?? it.Ev.steps;
+                if (sl == null) continue;
+                foreach (var st in sl)
                 {
-                    foreach (var st in ev.steps)
-                    {
-                        string c = string.IsNullOrEmpty(st.Category) ? InferCategory(st.Name) : st.Category;
-                        if (!cats.Contains(c)) cats.Add(c);
-                    }
-                }
-                if (seen.Add(ev))
-                {
-                    if (it.Type == 1) g.StepCount += ev.steps.Count;
-                    if (IsLiveEv(ev))
-                    {
-                        if (ev.thinkMs > g.Ms) g.Ms = ev.thinkMs;
-                    }
-                    else if (ev.thinkMs > 0)
-                    {
-                        g.Ms += ev.thinkMs;
-                    }
-                }
-                if (it.Type == 0 && g.Preview == null && !string.IsNullOrEmpty(ev.reasoning))
-                {
-                    string pv = FirstLine(ev.reasoning);
-                    if (pv.Length > 0) g.Preview = pv;
+                    string id = !string.IsNullOrEmpty(st.Id) ? st.Id : ((st.Name ?? "") + "|" + (st.ts ?? ""));
+                    if (!seenIds.Add(id)) continue;
+                    string c = string.IsNullOrEmpty(st.Category) ? InferCategory(st.Name) : st.Category;
+                    GroupCat found = null;
+                    for (int ci = 0; ci < cats.Count; ci++) if (cats[ci].Kind == c) { found = cats[ci]; break; }
+                    if (found != null) found.Count++;
+                    else cats.Add(new GroupCat { Kind = c, Count = 1 });
                 }
             }
-            g.Live = anyLive;
-            g.Summary = BuildGroupSummary(g, cats);
+            // 次数降序（稳定：同数保持首次出现顺序）
+            var ranked = new List<GroupCat>();
+            var rest = new List<GroupCat>(cats);
+            while (rest.Count > 0)
+            {
+                int best = 0;
+                for (int i = 1; i < rest.Count; i++) if (rest[i].Count > rest[best].Count) best = i;
+                ranked.Add(rest[best]);
+                rest.RemoveAt(best);
+            }
+            g.Cats = ranked;
+            for (int i = 0; i < ranked.Count; i++) g.StepCount += ranked[i].Count;
+            g.Summary = closed ? ClosedTitle(g) : "";
+        }
+
+        private class TlAtom
+        {
+            public int Kind; // 0 工具步骤, 1 思考正文, 2 回复, 3 插话气泡, 4 工具前过程正文段
+            public Evt Ev;
+            public TraceStep Step;
+            public string Text; // Kind == 1 分段思考时的本段文本
+            public long SortMs;
+            public int Seq;
+            public long StartMs;  // Kind == 1 分段思考：本段开始
+            public long EndMs;    // Kind == 1 分段思考：本段结束
+            public bool Running;  // Kind == 1 分段思考：本段是否为流式尾部
+        }
+
+        private static bool TryUnixMs(string ts, out long ms)
+        {
+            DateTimeOffset dto;
+            if (DateTimeOffset.TryParse(ts, out dto)) { ms = dto.ToUnixTimeMilliseconds(); return true; }
+            ms = 0;
+            return false;
+        }
+
+        // 把本轮的工具步骤、分段思考、回复与插话气泡拆成原子项并按发生时间稳定排序
+        private List<TlAtom> BuildTurnAtoms(TurnInfo turn)
+        {
+            var atoms = new List<TlAtom>();
+            long lastMs = 0;
+            for (int ei = turn.Start; ei < turn.End; ei++)
+            {
+                var ev = events[ei];
+                long ms;
+                long sortMs = TryUnixMs(ev.ts, out ms) ? ms : lastMs;
+                if (sortMs > lastMs) lastMs = sortMs;
+                if (ev.role == "user" && ev.steered)
+                {
+                    atoms.Add(new TlAtom { Kind = 3, Ev = ev, SortMs = sortMs, Seq = atoms.Count });
+                }
+                else if (ev.role == "assistant")
+                {
+                    long maxProcMs = 0;
+                    if (ev.steps != null)
+                    {
+                        for (int si = 0; si < ev.steps.Count; si++)
+                        {
+                            var st = ev.steps[si];
+                            long sms;
+                            long sMs = TryUnixMs(st.ts, out sms) ? sms : lastMs;
+                            if (sMs > lastMs) lastMs = sMs;
+                            if (sMs > maxProcMs) maxProcMs = sMs;
+                            atoms.Add(new TlAtom { Kind = 0, Ev = ev, Step = st, SortMs = sMs, Seq = atoms.Count });
+                        }
+                    }
+                    long ams;
+                    long aMs = TryUnixMs(ev.ts, out ams) ? ams : lastMs;
+                    if (aMs > lastMs) lastMs = aMs;
+                    // 回复原子的排序键 = 正文开始流出的时间（reply_ts）。实时态里 ev.ts 为空、旧的 aMs 只跟到最后一个工具步骤，
+                    // 导致最后一段思考（ts 更晚）掉到回复下面；落盘后 ev.ts 又变成结束时间，思考整段跳到回复上面。
+                    // 两处都改用同一个 reply_ts，回复位置从流式开始到落盘后都固定不动，新思考只会在它上方延续。
+                    long rts0 = 0;
+                    bool hasReplySort = !string.IsNullOrEmpty(ev.replyTs) && TryUnixMs(ev.replyTs, out rts0);
+                    long replySortMs = hasReplySort ? rts0 : aMs;
+                    if (ev.reasonParts != null && ev.reasonParts.Count > 0)
+                    {
+                        // 分段思考：每段独立计时（从本段开始到下一段开始 / 下一个工具步骤 / 回复时间），
+                        // 只有仍在流式输出的最后一段算「思考中」（对齐 DSH ReasoningRow：streaming && i === last）
+                        var partStarts = new List<long>();
+                        int nonEmptyParts = 0;
+                        for (int pi = 0; pi < ev.reasonParts.Count; pi++)
+                        {
+                            var rp0 = ev.reasonParts[pi];
+                            long t0 = 0;
+                            bool ok0 = rp0 != null && TryUnixMs(rp0.ts, out t0);
+                            partStarts.Add(ok0 ? t0 : -1);
+                            if (rp0 != null && !string.IsNullOrWhiteSpace(rp0.text)) nonEmptyParts++;
+                        }
+                        var stepTs = new List<long>();
+                        if (ev.steps != null)
+                        {
+                            for (int si = 0; si < ev.steps.Count; si++)
+                            {
+                                long t1;
+                                if (ev.steps[si] != null && TryUnixMs(ev.steps[si].ts, out t1)) stepTs.Add(t1);
+                            }
+                        }
+                        bool evLive = IsLiveEv(ev);
+                        bool evTextEmpty = string.IsNullOrEmpty(ev.text);
+                        string livePhase = ev.liveStatus != null ? (ev.liveStatus.Phase ?? "") : "";
+                        long replyMs = 0;
+                        bool hasReplyMs = TryUnixMs(ev.replyTs, out replyMs) || (!evLive && TryUnixMs(ev.ts, out replyMs));
+                        // reply_ts 被中间轮那段被丢弃的正文记早时，思考计时只算到本事件最后一个步骤为止
+                        if (hasReplyMs && maxProcMs > replyMs) replyMs = maxProcMs;
+                        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        int seenParts = 0;
+                        for (int pi = 0; pi < ev.reasonParts.Count; pi++)
+                        {
+                            var rp = ev.reasonParts[pi];
+                            if (rp == null || string.IsNullOrWhiteSpace(rp.text)) continue;
+                            seenParts++;
+                            long rMs = partStarts[pi] >= 0 ? partStarts[pi] : lastMs;
+                            if (rMs > lastMs) lastMs = rMs;
+                            if (rMs > maxProcMs) maxProcMs = rMs;
+                            long pEnd = long.MaxValue;
+                            for (int pj = pi + 1; pj < partStarts.Count; pj++)
+                                if (partStarts[pj] > rMs) { pEnd = Math.Min(pEnd, partStarts[pj]); break; }
+                            for (int sj = 0; sj < stepTs.Count; sj++)
+                                if (stepTs[sj] > rMs) { pEnd = Math.Min(pEnd, stepTs[sj]); break; }
+                            if (hasReplyMs && replyMs > rMs) pEnd = Math.Min(pEnd, replyMs);
+                            bool lastPart = seenParts == nonEmptyParts;
+                            // 尾部这一段仍在思考：没有后续步骤/正文，且阶段仍是思考（或拿不到阶段时按未结束处理）
+                            bool running = evLive && lastPart && pEnd == long.MaxValue && evTextEmpty
+                                && (livePhase == "" || livePhase == "reasoning" || livePhase == "waiting_model");
+                            long pEndVal = pEnd == long.MaxValue ? (running ? nowMs : rMs) : pEnd;
+                            atoms.Add(new TlAtom { Kind = 1, Ev = ev, Text = rp.text, SortMs = rMs, Seq = atoms.Count,
+                                StartMs = rMs, EndMs = pEndVal, Running = running });
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(ev.reasoning))
+                    {
+                        atoms.Add(new TlAtom { Kind = 1, Ev = ev, SortMs = aMs, Seq = atoms.Count });
+                    }
+                    if (ev.interimParts != null)
+                    {
+                        for (int ii = 0; ii < ev.interimParts.Count; ii++)
+                        {
+                            var ip = ev.interimParts[ii];
+                            if (ip == null || string.IsNullOrWhiteSpace(ip.text)) continue;
+                            long ims;
+                            long iMs = TryUnixMs(ip.ts, out ims) ? ims : lastMs;
+                            atoms.Add(new TlAtom { Kind = 4, Ev = ev, Text = ip.text, SortMs = iMs, Seq = atoms.Count });
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(ev.text))
+                    {
+                        // DSH 语义：同一轮里过程（工具步骤/思考）始终排在最终回答之前。reply_ts 若早于本事件最后一个
+                        // 步骤/思考（如带 tool_calls 的中间轮先流过一段被主干丢弃的正文，把 firstChunkAt 记早了），
+                        // 这里按过程最晚时间兜底，避免工具步骤掉到回复下面。
+                        if (maxProcMs > replySortMs) replySortMs = maxProcMs;
+                        if (replySortMs > lastMs) lastMs = replySortMs;
+                        atoms.Add(new TlAtom { Kind = 2, Ev = ev, SortMs = replySortMs, Seq = atoms.Count });
+                    }
+                }
+            }
+            atoms.Sort(delegate(TlAtom a, TlAtom b)
+            {
+                int c = a.SortMs.CompareTo(b.SortMs);
+                return c != 0 ? c : a.Seq.CompareTo(b.Seq);
+            });
+            return atoms;
+        }
+
+        private static Evt MakeInterimEvt(string turnKey, string text, long sortMs)
+        {
+            string tsIso = sortMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(sortMs).LocalDateTime.ToString("yyyy-MM-ddTHH:mm:ss") : "";
+            return new Evt { id = "interim|" + turnKey + "|" + sortMs, ts = tsIso, text = text };
         }
 
         private List<ProcGroup> BuildTurnGroups(TurnInfo turn)
         {
             var res = new List<ProcGroup>();
-            int finalIdx = -1;
+            Evt lastReplyEv = null;
             for (int i = 0; i < turn.Assistants.Count; i++)
-                if (!string.IsNullOrEmpty(turn.Assistants[i].text)) finalIdx = i;
+                if (!string.IsNullOrEmpty(turn.Assistants[i].text)) lastReplyEv = turn.Assistants[i];
+            var atoms = BuildTurnAtoms(turn);
+
             ProcGroup cur = null;
-            for (int i = 0; i < turn.Assistants.Count; i++)
+            ProcItem lastStepItem = null;
+            foreach (var atom in atoms)
             {
-                var ev = turn.Assistants[i];
-                bool hasSteps = ev.steps != null && ev.steps.Count > 0;
-                bool hasReason = !string.IsNullOrEmpty(ev.reasoning);
-                if (hasSteps || hasReason)
+                if (atom.Kind == 0)
                 {
                     if (cur == null)
                     {
-                        cur = new ProcGroup();
-                        cur.Key = turn.Key + "|g" + res.Count;
+                        cur = new ProcGroup { Key = turn.Key + "|g" + res.Count };
+                        res.Add(cur);
+                        lastStepItem = null;
+                    }
+                    if (lastStepItem == null)
+                    {
+                        lastStepItem = new ProcItem { Type = 1, Ev = atom.Ev, Steps = new List<TraceStep>() };
+                        cur.Items.Add(lastStepItem);
+                    }
+                    lastStepItem.Steps.Add(atom.Step);
+                }
+                else if (atom.Kind == 1)
+                {
+                    lastStepItem = null;
+                    if (cur == null)
+                    {
+                        cur = new ProcGroup { Key = turn.Key + "|g" + res.Count };
                         res.Add(cur);
                     }
-                    // 工具步骤发生在上一条回复之后、本条回复的思考之前
-                    if (hasSteps) cur.Items.Add(new ProcItem { Type = 1, Ev = ev });
-                    if (hasReason) cur.Items.Add(new ProcItem { Type = 0, Ev = ev });
+                    cur.Items.Add(new ProcItem { Type = 0, Ev = atom.Ev, text = atom.Text,
+                        StartMs = atom.StartMs, EndMs = atom.EndMs, Running = atom.Running });
                 }
-                if (!string.IsNullOrEmpty(ev.text))
+                else if (atom.Kind == 3)
                 {
-                    cur = null;
-                    var rg = new ProcGroup();
-                    rg.IsReply = true;
-                    rg.ReplyEv = ev;
-                    rg.IsFinalReply = i == finalIdx;
-                    res.Add(rg);
+                    cur = null; lastStepItem = null;
+                    res.Add(new ProcGroup { IsSteer = true, SteerEv = atom.Ev, Key = turn.Key + "|s" + res.Count });
+                }
+                else if (atom.Kind == 4)
+                {
+                    cur = null; lastStepItem = null;
+                    res.Add(new ProcGroup { IsInterim = true, InterimEv = MakeInterimEvt(turn.Key, atom.Text, atom.SortMs), Key = turn.Key + "|m" + res.Count });
+                }
+                else
+                {
+                    cur = null; lastStepItem = null;
+                    res.Add(new ProcGroup { IsReply = true, ReplyEv = atom.Ev, IsFinalReply = atom.Ev == lastReplyEv, Key = turn.Key + "|r" + res.Count });
                 }
             }
-            for (int i = 0; i < res.Count; i++) if (!res[i].IsReply) FillGroupMeta(res[i]);
+            // 组是否已结束（对齐 DSH：被回复/插话/边界截断，或整轮已结束）——结束的组显示类别摘要，未结束的组显示实时活动
+            for (int i = 0; i < res.Count; i++)
+            {
+                if (res[i].IsReply || res[i].IsSteer || res[i].IsInterim) continue;
+                bool closed = !turn.Live || i < res.Count - 1;
+                FillGroupMeta(res[i], closed);
+            }
+            // 实时状态：只挂在最后一个尚未结束的过程组上（没有过程项且轮次仍在运行就补一个空组）
+            Evt liveEv = null;
+            for (int i = 0; i < turn.Assistants.Count; i++)
+                if (IsLiveEv(turn.Assistants[i]) && turn.Assistants[i].liveStatus != null) liveEv = turn.Assistants[i];
+            if (liveEv != null)
+            {
+                ProcGroup target = null;
+                for (int i = res.Count - 1; i >= 0; i--)
+                    if (!res[i].IsReply && !res[i].IsSteer && !res[i].IsInterim) { target = res[i]; break; }
+                if (target != null && !target.Closed)
+                {
+                    target.Status = liveEv.liveStatus;
+                }
+                else if (target == null && turn.Live)
+                {
+                    target = new ProcGroup { Key = turn.Key + "|glive", Closed = false, Live = true, Status = liveEv.liveStatus };
+                    int at = res.Count;
+                    for (int i = 0; i < res.Count; i++)
+                        if (res[i].IsReply || res[i].IsSteer || res[i].IsInterim) { at = i; break; }
+                    res.Insert(at, target);
+                }
+            }
             return res;
+        }
+
+        // 整轮折叠资格（对齐 DSH：运行中、停止/失败、中途有插话输入、没有过程内容都不可整轮收起）
+        private bool TurnFoldable(TurnInfo turn)
+        {
+            // 只有存在过程内容（工具或思考）的已结束轮次才画「已完成」折叠条，
+            // 避免纯聊天轮次出现「点开里面什么也没有」的空折叠；含插话的轮次仍可折叠
+            if (!P_FoldCompletedTurns) return false;
+            if (turn.Live) return false;
+            if (!turn.HasProcess) return false;
+            return true;
         }
 
         private bool DefaultTurnExpanded(TurnInfo turn, int index, int count)
         {
-            if (transcriptView == "verbose") return true;
-            if (turn.Live) return transcriptView != "compact";
+            if (turn.Live) return true;
+            if (!P_FoldCompletedTurns) return true;
+            if (!TurnFoldable(turn)) return true;
             if (collapseTiming == "next-input" && index == count - 1) return true;
             return false;
         }
@@ -4738,19 +5686,16 @@ namespace HalcyonDesktop
             return DefaultTurnExpanded(turn, index, count);
         }
 
-        private bool DefaultGroupExpanded(ProcGroup g, TurnInfo turn)
-        {
-            if (transcriptView == "detailed") return true;
-            if (transcriptView == "standard") return turn.Live;
-            return false;
-        }
-
+        // 组默认开合：保留 DSH 历史组收起的同时，适配 Halcyon 运行期默认展开（否则「深度思考中」的实时正文会被组默认收起挡住）
+        // 详细模式历史组展开、标准模式运行中的组展开；简洁模式与已结束组初始收起；手动点击优先
         private bool GroupExpanded(ProcGroup g, TurnInfo turn)
         {
             bool v;
             string k = "G:" + g.Key;
             if (groupOpen.TryGetValue(k, out v)) return v;
-            return DefaultGroupExpanded(g, turn);
+            if (transcriptView == "detailed") return true;
+            if (transcriptView == "standard") return turn.Live;
+            return false;
         }
 
         private bool IsThinkOpenKey(string key, bool def)
@@ -4760,26 +5705,136 @@ namespace HalcyonDesktop
             return def;
         }
 
-        private string FoldLabel(TurnInfo turn)
+        // DSH 运行时长格式：不补前导零；满 60 秒出分钟，满 60 分钟出小时
+        private static string FmtRunDuration(long ms)
         {
-            if (turn.Live)
-            {
-                string s = "正在处理中…";
-                if (turn.StepCount > 0) s += " · 已行动 " + turn.StepCount + " 步";
-                return s;
-            }
-            string r = "已完成";
-            if (turn.Ms > 0) r += " · 用时 " + FmtElapsed(turn.Ms);
-            if (turn.StepCount > 0) r += " · " + turn.StepCount + " 个行动";
-            return r;
+            long total = Math.Max(0, ms / 1000);
+            long h = total / 3600, m = (total / 60) % 60, s = total % 60;
+            var sb = new StringBuilder();
+            if (h > 0) sb.Append(h).Append("小时");
+            if (total >= 60) sb.Append(m).Append("分");
+            sb.Append(s).Append("秒");
+            return sb.ToString();
         }
 
-        private static string GroupLabel(ProcGroup g)
+        // 整轮控件文案（对齐 DSH TurnProcessNodeView）：已完成，用时 X / 已完成
+        private static string FoldLabel(TurnInfo turn)
         {
-            string s = g.Summary ?? "";
-            if (g.StepCount > 0) s += " · " + g.StepCount + " 步";
-            if (g.Ms > 0) s += " · " + FmtElapsed(g.Ms);
-            return s;
+            long dur = turn.DurMs;
+            return dur > 0 ? "已完成，用时 " + FmtRunDuration(dur) : "已完成";
+        }
+
+        // DSH 已结束组的类别摘要文案（message.stepProcess.done.*）
+        private static string DoneLabel(string cat)
+        {
+            switch (cat)
+            {
+                case "read": return "已读取文件";
+                case "readImage": return "已读取图片";
+                case "search": return "已搜索代码";
+                case "write": return "已写入文件";
+                case "edit": return "修改了文件";
+                case "commands": return "执行了命令";
+                case "code": return "运行了代码";
+                case "webSearch": return "已搜索网页";
+                case "webFetch": return "已访问网页";
+                case "subagents": return "已协调子代理";
+                case "plan": return "更新了计划";
+                case "questions": return "向用户提出了问题";
+                case "context": return "已注入上下文";
+                default: return "已调用工具";
+            }
+        }
+
+        private static string LiveLabel(string cat)
+        {
+            switch (cat)
+            {
+                case "read": return "正在读取文件";
+                case "readImage": return "正在读取图片";
+                case "search": return "正在搜索代码";
+                case "write": return "正在写入文件";
+                case "edit": return "正在编辑文件";
+                case "commands": return "正在运行命令";
+                case "code": return "正在运行代码";
+                case "webSearch": return "正在搜索网页";
+                case "webFetch": return "正在访问网页";
+                case "subagents": return "正在协调子代理";
+                case "plan": return "正在更新计划";
+                case "questions": return "等待你的操作";
+                case "context": return "正在分析请求";
+                default: return "正在调用工具";
+            }
+        }
+
+        // 已结束组标题（对齐 DSH processTitle）：类别按次数降序取前三，用已结束文案组合（并 / ，/ 等），不带次数与耗时
+        private static string ClosedTitle(ProcGroup g)
+        {
+            if (g.Cats == null || g.Cats.Count == 0) return "已完成分析";
+            var labels = new List<string>();
+            for (int i = 0; i < g.Cats.Count && i < 3; i++) labels.Add(DoneLabel(g.Cats[i].Kind));
+            string first = labels[0];
+            if (labels.Count == 1) return first;
+            if (labels.Count == 2)
+            {
+                string second = labels[1];
+                if (first.StartsWith("已") && second.StartsWith("已")) second = second.Substring(1);
+                return first + "并" + second;
+            }
+            string title = string.Join("，", labels.ToArray());
+            if (g.Cats.Count > 3) title += "等";
+            return title;
+        }
+
+        // 运行中组标题（对齐 DSH ProcessGroupHeader）：实时类别文案，标准/详细模式追加实时详情，简洁模式不追加
+        private string LiveGroupTitle(ProcGroup g)
+        {
+            if (g.Status != null)
+            {
+                string t = g.Status.Label ?? "正在分析请求";
+                string d = g.Status.Detail ?? "";
+                if (P_LiveProcessDetail && d.Length > 0 && d != t && t.IndexOf(d, StringComparison.Ordinal) < 0)
+                    t += " · " + d;
+                return t;
+            }
+            if (g.Cats != null && g.Cats.Count > 0) return LiveLabel(g.Cats[0].Kind);
+            return "正在分析请求";
+        }
+
+        // 组头/工具行左侧活动类别（决定图标；DSH 用类别图标，悬停/展开时换成箭头）
+        private static string GroupActivity(ProcGroup g)
+        {
+            if (g.Closed)
+            {
+                if (g.Cats != null && g.Cats.Count > 0) return g.Cats[0].Kind;
+                return g.HasReason ? "thinking" : "thinking";
+            }
+            foreach (var it in g.Items)
+            {
+                if (it.Type != 1) continue;
+                var sl = it.Steps ?? it.Ev.steps;
+                if (sl == null) continue;
+                foreach (var st in sl)
+                    if (st.Status == "running")
+                        return string.IsNullOrEmpty(st.Category) ? InferCategory(st.Name) : st.Category;
+            }
+            if (g.Status != null)
+            {
+                string l = g.Status.Label ?? "";
+                if (l.Contains("读取任务输出")) return "read";
+                if (l.Contains("命令")) return "commands";
+                if (l.Contains("图片")) return "readImage";
+                if (l.Contains("文件")) return "read";
+                if (l.Contains("代码")) return "code";
+                if (l.Contains("网页")) return "webFetch";
+                if (l.Contains("计划")) return "plan";
+                if (l.Contains("智能体")) return "subagents";
+                if (l.Contains("操作")) return "questions";
+                if (l.Contains("分析") || l.Contains("思考") || l.Contains("等待模型") || l.Contains("生成回复")) return "thinking";
+            }
+            if (g.HasReason) return "thinking";
+            if (g.Cats != null && g.Cats.Count > 0) return g.Cats[0].Kind;
+            return "tools";
         }
 
         // 图片行布局：按最大可用宽度等比缩放（单张可大一点，多张统一高度）
@@ -4886,31 +5941,17 @@ namespace HalcyonDesktop
             y += LabelH + h0 + Gap - 2;
         }
 
-        private void AddFoldRow(TurnInfo turn, bool expanded, ref int y, int colX, int colW)
+        // 整轮控件行（对齐 DSH TurnProcessNodeView）：仅已结束轮次显示；运行中由底部运行状态行承担
+        private void AddFoldRow(TurnInfo turn, bool expanded, bool foldable, ref int y, int colX, int colW)
         {
             var b = new Block();
             b.User = false;
             b.Kind = 6;
             b.Key = "T:" + turn.Key;
             b.Open = expanded;
-            b.Live = turn.Live;
+            b.Live = false;
+            b.Foldable = foldable;
             b.Text = FoldLabel(turn);
-            b.X = colX;
-            b.Y = y;
-            b.W = colW - 4;
-            b.H = 28;
-            blocks.Add(b);
-            y += 28;
-        }
-
-        private void AddGroupHeader(ProcGroup g, bool expanded, ref int y, int colX, int colW)
-        {
-            var b = new Block();
-            b.User = false;
-            b.Kind = 7;
-            b.Key = "G:" + g.Key;
-            b.Open = expanded;
-            b.Text = GroupLabel(g);
             b.X = colX;
             b.Y = y;
             b.W = colW - 4;
@@ -4919,55 +5960,229 @@ namespace HalcyonDesktop
             y += 24;
         }
 
-        private void AddReasonPreview(ProcGroup g, ref int y, int colX, int colW)
+        // 过程组头（对齐 DSH ProcessGroupHeader）：类别图标（悬停/展开换成箭头）+ 标题；实时标题最短保留 150ms
+        private void AddGroupHeader(ProcGroup g, bool expanded, ref int y, int colX, int colW)
         {
+            string key = "G:" + g.Key;
+            string text;
+            if (g.Closed) text = g.Summary ?? ClosedTitle(g);
+            else
+            {
+                string desired = LiveGroupTitle(g);
+                string shown;
+                long at;
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (liveTitleShown.TryGetValue(key, out shown) && shown != desired && liveTitleShownAt.TryGetValue(key, out at) && now - at < 150)
+                    text = shown;
+                else
+                {
+                    if (!liveTitleShown.TryGetValue(key, out shown) || shown != desired)
+                    {
+                        liveTitleShown[key] = desired;
+                        liveTitleShownAt[key] = now;
+                    }
+                    text = desired;
+                }
+            }
             var b = new Block();
             b.User = false;
-            b.Kind = 8;
-            b.Key = g.Key + "|pv";
-            b.Text = g.Preview;
+            b.Kind = 7;
+            b.Key = key;
+            b.Open = expanded;
+            b.Live = !g.Closed;
+            b.IconKind = GroupActivity(g);
+            b.Text = text;
             b.X = colX;
             b.Y = y;
             b.W = colW - 4;
-            b.H = 22;
+            b.H = expanded ? 32 : 24;   // 展开时组头底部留 8px（DSH padding-bottom: 8px）
             blocks.Add(b);
-            y += 22;
+            y += b.H;
         }
 
-        private void AddReasonRow(Evt ev, string key, bool defaultOpen, ref int y, int colX, int colW)
+        // 运行中状态行（对齐 DSH RunningStatus）：鲸鱼尾 + 「深度求索中，用时 N 秒 ···」，每秒跳动
+        private void AddRunningStatus(TurnInfo turn, ref int y, int colX, int colW)
         {
+            var b = new Block();
+            b.User = false;
+            b.Kind = 10;
+            b.Key = "RUN:" + turn.Key;
+            b.Live = true;
+            b.StartMs = turn.StartMs;
+            // 模型还没吐出任何思考或正文（也没进工具）时显示「等待响应中」，首块到达后转为「深度求索中」
+            b.StatusHead = "等待响应中";
+            for (int i = 0; i < turn.Assistants.Count; i++)
+            {
+                var ev = turn.Assistants[i];
+                if (!IsLiveEv(ev)) continue;
+                bool started = !string.IsNullOrEmpty(ev.text) || !string.IsNullOrEmpty(ev.reasoning)
+                    || (ev.reasonParts != null && ev.reasonParts.Count > 0)
+                    || (ev.steps != null && ev.steps.Count > 0)
+                    || (ev.liveStatus != null && ev.liveStatus.Phase != "waiting_model");
+                if (started) { b.StatusHead = "深度求索中"; break; }
+            }
+            b.X = colX;
+            b.Y = y + 6;
+            b.W = colW - 4;
+            b.H = 24;
+            blocks.Add(b);
+            y += 24 + 10;
+        }
+
+
+
+        // 工具步骤展开后的详情文本（对齐 DSH ToolRow 通用 IO 卡）：输入 / 输出 两段；没有内容则不可展开
+        private static string StepDetailText(TraceStep st)
+        {
+            if (st == null) return "";
+            var sb = new StringBuilder();
+            if (!string.IsNullOrEmpty(st.Args)) sb.Append("输入\n").Append(st.Args);
+            if (!string.IsNullOrEmpty(st.Output))
+            {
+                if (sb.Length > 0) sb.Append("\n\n");
+                sb.Append("输出\n").Append(st.Output);
+            }
+            return sb.ToString();
+        }
+
+        // 终端卡命令行：优先取参数里的 command 字段，去掉插件前缀「command: 」
+        private static string CleanCommandText(TraceStep st)
+        {
+            string a = st.Args ?? "";
+            if (a.StartsWith("command:", StringComparison.OrdinalIgnoreCase))
+            {
+                string c = a.Substring(8).Trim();
+                if (c.Length > 0) return c;
+            }
+            if (!string.IsNullOrEmpty(st.Detail)) return st.Detail.Trim();
+            return a.Trim();
+        }
+
+        // 插件 stdout 格式为「exit: N\nstdout:\n…\nstderr:\n…」，终端卡正文去掉这些外壳行，直接呈现输出文本
+        private static string CleanTermOutput(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            var lines = raw.Replace("\r", "").Split('\n');
+            var keep = new List<string>();
+            bool firstNonEmpty = true;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].TrimEnd();
+                string tt = t.Trim();
+                if (firstNonEmpty && tt.Length > 0)
+                {
+                    firstNonEmpty = false;
+                    if (tt.StartsWith("exit:", StringComparison.OrdinalIgnoreCase)) continue;
+                }
+                if (tt.Equals("stdout:", StringComparison.OrdinalIgnoreCase) || tt.Equals("stderr:", StringComparison.OrdinalIgnoreCase)) continue;
+                keep.Add(t);
+            }
+            return string.Join("\n", keep.ToArray()).Trim('\n');
+        }
+
+        // 按预排版行绘制文本（不参与选中，用于展开详情/阶段说明）
+        private static bool ReasonLive(ProcItem it)
+        {
+            if (it == null) return false;
+            return it.StartMs > 0 ? it.Running : IsLiveEv(it.Ev);
+        }
+
+        // 思考行折叠预览（对齐 DSH ReasoningRow）：
+        // 运行中取「最近一个首行以换行结束的段落」的首行（未完成的单行没有预览）；结算后取全文首行；去掉 ** 标记
+        private static string ReasoningPreview(string text, bool running)
+        {
+            string t = (text ?? "").Replace("\r", "").Replace("**", "");
+            if (t.Trim().Length == 0) return "";
+            if (!running)
+            {
+                string f = FirstLine(t);
+                return f;
+            }
+            string summary = "";
+            var sep = new Regex(@"\n[\t ]*\n+");
+            int paraStart = 0;
+            while (true)
+            {
+                var m = sep.Match(t, paraStart);
+                int paraEnd = m.Success ? m.Index : t.Length;
+                int nl = t.IndexOf('\n', paraStart);
+                if (nl != -1 && nl <= paraEnd)
+                {
+                    string cand = t.Substring(paraStart, nl - paraStart).Trim();
+                    if (cand.Length > 0) summary = cand;
+                }
+                if (!m.Success) break;
+                paraStart = m.Index + m.Length;
+            }
+            if (summary.Length > 90) summary = summary.Substring(0, 90) + "…";
+            return summary;
+        }
+
+        private void AddReasonRow(ProcItem it, string key, bool defaultOpen, ref int y, int colX, int colW, string segText = null)
+        {
+            var ev = it.Ev;
+            string rt = (segText ?? ev.reasoning ?? "").Trim();
             bool open = IsThinkOpenKey(key, defaultOpen);
-            bool live = IsLiveEv(ev);
+            bool live = ReasonLive(it);
+            bool manual = thinkOpen.ContainsKey(key);
+            // 行级展开/收起动画：手动点击即时切换；自动开合（运行中自动展开 → 思考结束自动收起）走 180ms 过渡
+            int rw = colW - 24;
+            List<TextLine> rlines = null;
+            int rhFull = 0;
+            if (rt.Length > 0)
+            {
+                rlines = TextLayouter.Layout(LayoutG, rt, thinkBodyFont, Math.Max(80, rw - 12), thinkLineH);
+                rhFull = rlines.Count * thinkLineH + 12;
+            }
+            float rowAlpha;
+            bool animateRow = !manual && P_LiveProcessDetail && (live || rowAnim.ContainsKey(key));
+            // 流式聚焦增强：展开的思考正文限高成自己的可视区（鼠标在正文上滚轮只滚正文，见 TryScrollReasonBody），
+            // 可视区上限与限高组窗口同一套并留出标题行，单条展开时正好占满组窗口
+            int groupMaxH = Math.Min(GroupCapMax, Math.Max(120, ClientSize.Height / 2));
+            int rhCap = rhFull > 0 ? Math.Min(rhFull, Math.Max(48, groupMaxH - 24)) : 0;
+            int animTotal = StepRowAnim(key, (open && rt.Length > 0) ? rhCap + 8 : 0, animateRow, out rowAlpha);
+            bool bodyVisible = animTotal > 8 && rhFull > 0;
             var hb = new Block();
             hb.User = false;
             hb.Kind = 1;
             hb.Key = key;
-            hb.Open = open;
-            hb.HasBody = true;
+            hb.Open = open || bodyVisible;
+            hb.HasBody = true;   // 始终保留箭头，避免首个思考 token 到达时标题横向跳动
             hb.Live = live;
-            hb.ThinkMs = ev.thinkMs;
+            // 分段思考用本段自己的耗时（对齐 DSH：每段独立）；没有分段计时时回退整条事件的耗时
+            hb.ThinkMs = it.StartMs > 0 ? Math.Max(0, (it.Running ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : it.EndMs) - it.StartMs) : ev.thinkMs;
             hb.StepCount = 0;
+            hb.Preview = (!open && !bodyVisible && P_SettledReasoningPreview) ? ReasoningPreview(rt, live) : "";
             hb.X = colX + 12;
             hb.Y = y;
             hb.W = colW - 20;
             hb.H = 24;
             blocks.Add(hb);
             y += 24;
-            if (open)
+            if (bodyVisible)
             {
-                string rt = (ev.reasoning ?? "").Trim();
-                int rw = colW - 24;
-                var rlines = TextLayouter.Layout(LayoutG, rt, thinkBodyFont, Math.Max(80, rw - 12), thinkLineH);
-                int rh = rlines.Count * thinkLineH + 12;
+                int rhShow = Math.Min(rhCap, Math.Max(1, animTotal - 8));
                 var rb = new Block();
                 rb.User = false;
                 rb.Kind = 3;
+                rb.Live = live && P_LiveAutoDetail;   // 仅标准/详细/完全展开启用实时详情时，流式正文竖线用 Accent 色
                 rb.Key = key;
                 rb.Text = rt;
+                // 流式聚焦增强：运行中的思考正文逐字揭示（已揭示字符数由 StepReveal 按经过时间推进）
+                if (live && P_LiveAutoDetail)
+                {
+                    int rv;
+                    if (!revealShown.TryGetValue(key, out rv)) rv = 0;
+                    rb.RevealChars = rv < rt.Length ? rv : -1;
+                    liveReasonKeys.Add(key);
+                }
                 rb.X = colX + 12;
                 rb.Y = y;
                 rb.W = rw;
-                rb.H = rh;
+                rb.H = rhShow;
+                rb.FullH = rhFull;
+                rb.ClipH = rhShow < rhCap ? rhShow : -1;
+                rb.AnimAlpha = rowAlpha;
                 rb.SelId = key + "|r";
                 rb.Lines = rlines;
                 rb.Font = thinkBodyFont;
@@ -4975,25 +6190,166 @@ namespace HalcyonDesktop
                 rb.TextX = 12;
                 rb.TextY = 4;
                 blocks.Add(rb);
-                y += rh + 8;
+                // 正文内部滚动状态（键同 SelId）：运行中自动跟随底部；用户手动滚离底部后保持当前位置
+                string bk = key + "|r";
+                int bodyMax = Math.Max(0, rhFull - rhCap);
+                if (bodyMax > 0)
+                {
+                    int prevSc, prevMax;
+                    bool had = reasonBodyScroll.TryGetValue(bk, out prevSc);
+                    reasonBodyMax.TryGetValue(bk, out prevMax);
+                    bool follow = had ? (live && prevSc >= prevMax - 6) : live;
+                    int sc = follow ? bodyMax : Math.Max(0, Math.Min(bodyMax, prevSc));
+                    reasonBodyScroll[bk] = sc;
+                    reasonBodyMax[bk] = bodyMax;
+                }
+                else
+                {
+                    reasonBodyScroll.Remove(bk);
+                    reasonBodyMax.Remove(bk);
+                }
+                y += animTotal;
+            }
+            else
+            {
+                string bk = key + "|r";
+                reasonBodyScroll.Remove(bk);
+                reasonBodyMax.Remove(bk);
             }
         }
 
-        private void AddStepsList(List<TraceStep> steps, string key, ref int y, int colX, int colW)
+        private void AddStepsList(List<TraceStep> steps, string key, ref int y, int colX, int colW, bool liveAuto = false)
         {
             if (steps == null || steps.Count == 0) return;
-            int bh = steps.Count * 24 + 4;
+            var rows = new List<StepRowLayout>();
+            int cy = 0;
+            int maxTextW = Math.Max(80, colW - 20 - 30);
+            bool anyRunning = false;
+            for (int i = 0; i < steps.Count; i++)
+            {
+                var st = steps[i];
+                if (st.Status == "running") anyRunning = true;
+                string id = string.IsNullOrEmpty(st.Id) ? ((st.Name ?? "") + "|" + (st.ts ?? "")) : st.Id;
+                string skey = "ST:" + key + "|" + i + "|" + id;
+                bool expandable = !string.IsNullOrEmpty(st.Args) || !string.IsNullOrEmpty(st.Output);
+                bool open = false;
+                bool manual = stepOpen.ContainsKey(skey);
+                if (expandable)
+                {
+                    bool userOpen;
+                    if (stepOpen.TryGetValue(skey, out userOpen)) open = userOpen;
+                    else open = liveAuto && st.Status == "running";   // 流式聚焦增强：运行中的工具行自动展开，手动开合优先
+                }
+                int rowTop = cy;
+                bool logicalOpen = open && expandable;
+                var rl = new StepRowLayout { Index = i, RowY = cy, RowH = 24, Open = logicalOpen, Expandable = expandable, Key = skey };
+                cy += 24;
+                if (logicalOpen)
+                {
+                    rl.DetailText = StepDetailText(st);
+                    string cat = string.IsNullOrEmpty(st.Category) ? InferCategory(st.Name) : st.Category;
+                    int cardW = (colW - 20) + 4;
+                    rl.LabelW = Math.Max(
+                        TextRenderer.MeasureText("输入", thinkBodyFont, new Size(1000, 100), TextFormatFlags.NoPadding).Width,
+                        TextRenderer.MeasureText("输出", thinkBodyFont, new Size(1000, 100), TextFormatFlags.NoPadding).Width);
+                    int lineH = Math.Max(thinkLineH, TextLayouter.LineHeight(LayoutG, codeFont));
+                    rl.LineH = lineH;
+                    rl.PromptW = TextRenderer.MeasureText("$ ", codeFont, new Size(1000, 100), TextFormatFlags.NoPadding).Width;
+                    int payloadW = Math.Max(80, cardW - 46 - rl.LabelW);
+                    const int maxSecH = 150;   // DSH .ioSection max-height: 150px
+                    const int padY = 12;
+
+                    if (cat == "commands")
+                    {
+                        // 命令类：终端卡（$ 命令 + 输出正文），等宽字体呈现，不再重复包一层「输入/输出」文本
+                        rl.TermCard = true;
+                        rl.TermCmd = CleanCommandText(st);
+                        string outBody = CleanTermOutput(st.Output);
+                        var cmdLines = TextLayouter.Layout(LayoutG, rl.TermCmd ?? "", codeFont, Math.Max(80, cardW - 32 - rl.PromptW), lineH);
+                        int cmdContentH = cmdLines.Count * lineH;
+                        int cmdSecH = Math.Min(80, cmdContentH + 16);
+                        rl.TermLines = cmdLines;
+                        rl.OutText = outBody;
+                        rl.OutLines = outBody.Length > 0 ? TextLayouter.Layout(LayoutG, outBody, codeFont, Math.Max(80, cardW - 32), lineH) : new List<TextLine>();
+                        rl.TermContentH = rl.OutLines.Count * lineH;
+                        rl.TermViewH = rl.TermContentH > 0 ? Math.Min(rl.TermContentH, Math.Max(48, 220 - cmdSecH)) : 0;
+                        rl.TermOutTop = cmdSecH + (rl.TermContentH > 0 ? (1 + 8) : 0);
+                        rl.DetailY = cy + 2;
+                        rl.DetailH = cmdSecH + (rl.TermContentH > 0 ? (1 + 8 + rl.TermViewH + 10) : 0);
+                    }
+                    else
+                    {
+                        rl.HasIn = !string.IsNullOrEmpty(st.Args);
+                        rl.HasOut = !string.IsNullOrEmpty(st.Output);
+                        rl.HasDivider = rl.HasIn && rl.HasOut;
+                        rl.InText = st.Args ?? "";
+                        rl.OutText = st.Output ?? "";
+                        rl.InLines = rl.HasIn ? TextLayouter.Layout(LayoutG, rl.InText, codeFont, payloadW, lineH) : new List<TextLine>();
+                        rl.OutLines = rl.HasOut ? TextLayouter.Layout(LayoutG, rl.OutText, codeFont, payloadW, lineH) : new List<TextLine>();
+                        rl.InContentH = rl.InLines.Count * lineH;
+                        rl.OutContentH = rl.OutLines.Count * lineH;
+                        rl.InViewH = Math.Max(0, Math.Min(rl.InContentH, maxSecH - 2 * padY));
+                        rl.OutViewH = Math.Max(0, Math.Min(rl.OutContentH, maxSecH - 2 * padY));
+                        rl.InSecH = rl.HasIn ? Math.Min(maxSecH, rl.InContentH + 2 * padY) : 0;
+                        rl.OutSecTop = rl.InSecH + (rl.HasDivider ? 1 : 0);
+                        rl.OutSecH = rl.HasOut ? Math.Min(maxSecH, rl.OutContentH + 2 * padY) : 0;
+                        rl.InViewTop = padY;
+                        rl.OutViewTop = rl.OutSecTop + padY;
+                        rl.DetailY = cy + 2;
+                        rl.DetailH = rl.InSecH + (rl.HasDivider ? 1 : 0) + rl.OutSecH;
+                        rl.Lines = rl.InLines.Count >= rl.OutLines.Count ? rl.InLines : rl.OutLines;
+                    }
+                    stepDetailCache[skey] = rl;
+                    stepCacheSeen.Add(skey);
+                }
+                // 行级展开/收起动画：自动开合 180ms；手动点过的行即时切换
+                bool animateRow = !manual && liveAuto;
+                float rowAlpha;
+                if (animateRow)
+                {
+                    int fullTotal = logicalOpen ? (2 + rl.DetailH + 8) : 0;
+                    int animTotal = StepRowAnim(skey, fullTotal, true, out rowAlpha);
+                    if (logicalOpen)
+                    {
+                        rl.AnimH = Math.Min(rl.DetailH, Math.Max(0, animTotal - 2));
+                        rl.AnimAlpha = rowAlpha;
+                        cy = (rowTop + 24) + animTotal;
+                    }
+                    else if (animTotal > 2 && stepDetailCache.ContainsKey(skey))
+                    {
+                        // 自动收起：用上一帧缓存的完整详情卡布局，按动画高度裁剪显示
+                        var disp = stepDetailCache[skey].Clone();
+                        disp.RowY = rowTop;
+                        disp.DetailY = rowTop + 24 + 2;
+                        disp.Open = true;
+                        disp.AnimH = Math.Min(disp.DetailH, animTotal - 2);
+                        disp.AnimAlpha = rowAlpha;
+                        stepCacheSeen.Add(skey);
+                        cy = (rowTop + 24) + animTotal;
+                        rl = disp;
+                    }
+                }
+                else
+                {
+                    StepRowAnim(skey, logicalOpen ? (2 + rl.DetailH + 8) : 0, false, out rowAlpha);
+                    if (logicalOpen) cy = rl.DetailY + rl.DetailH + 8;
+                }
+                rows.Add(rl);
+            }
+            int bh = cy + 4;
             var tb = new Block();
             tb.User = false;
             tb.Kind = 2;
             tb.Key = key;
+            tb.Live = anyRunning;
             tb.Steps = steps;
+            tb.StepRows = rows;
             tb.X = colX + 12;
             tb.Y = y;
             tb.W = colW - 20;
             tb.H = bh;
             blocks.Add(tb);
-            y += bh + 8;
+            y += bh + 4;
         }
 
         private void AddReplyBlocks(Evt ev, int colX, int colW, ref int y, bool showLabel)
@@ -5015,7 +6371,9 @@ namespace HalcyonDesktop
                 var blines = TextLayouter.Layout(LayoutG, st, DshAiFont, colW - 4, DshAiLineH);
                 var b = new Block();
                 b.User = false;
-                b.Kind = bi == 0 ? 0 : 5;
+                // showLabel=false 的过程段也走 Kind=5：工作模式绘制分支会对 Kind==0 强制画名字/状态点，
+                // 若过程段用 Kind=0 且 TextY=0，名字状态点会压在正文第一行上。
+                b.Kind = (showLabel && bi == 0) ? 0 : 5;
                 b.ShowLabel = showLabel && bi == 0;
                 b.PersonaId = ev.personaId;
                 b.PersonaName = ev.personaName;
@@ -5030,6 +6388,7 @@ namespace HalcyonDesktop
                 b.Lines = blines;
                 b.Font = DshAiFont;
                 b.LineH = DshAiLineH;
+                b.Live = IsLiveEv(ev);   // 流式聚焦增强：运行中的正文用尾部字符淡入 + 行级渐隐
                 b.TextX = 0;
                 blocks.Add(b);
                 y += b.H + Gap;
@@ -5039,73 +6398,117 @@ namespace HalcyonDesktop
         }
 
         // 完全展开：不折叠整轮、不分组，思考正文与行动列表全部直接排出来
+        // 完全展开：不折叠整轮、没有组头，思考行与工具行按时间顺序全部平铺（单个正文仍需手动展开）
         private void RenderVerboseTurn(TurnInfo turn, int colX, int colW, ref int y)
         {
-            foreach (var ev in turn.Assistants)
+            int dmaxV = (int)(colW * 0.68) - 32;
+            if (dmaxV < 60) dmaxV = 60;
+            var atoms = BuildTurnAtoms(turn);
+            int seq = 0;
+            for (int i = 0; i < atoms.Count; i++)
             {
-                bool live = IsLiveEv(ev);
-                bool hasReason = !string.IsNullOrEmpty(ev.reasoning);
-                bool hasSteps = ev.steps != null && ev.steps.Count > 0;
-                if (hasReason || hasSteps)
+                var a = atoms[i];
+                if (a.Kind == 3) { AddUserBubble(a.Ev, dmaxV, colX, colW, ref y); continue; }
+                if (a.Kind == 2) { AddReplyBlocks(a.Ev, colX, colW, ref y, true); continue; }
+                if (a.Kind == 4) { AddReplyBlocks(MakeInterimEvt(turn.Key, a.Text, a.SortMs), colX, colW, ref y, false); continue; }
+                if (a.Kind == 1)
                 {
-                    var hb = new Block();
-                    hb.User = false;
-                    hb.Kind = 1;
-                    hb.Key = "V:" + ThinkKey(ev);
-                    hb.Open = false;
-                    hb.HasBody = false;
-                    hb.Live = live;
-                    hb.ThinkMs = ev.thinkMs;
-                    hb.StepCount = hasSteps ? ev.steps.Count : 0;
-                    hb.X = colX;
-                    hb.Y = y;
-                    hb.W = colW - 4;
-                    hb.H = 24;
-                    blocks.Add(hb);
-                    y += 24;
-                    if (hasReason)
-                    {
-                        string rt = (ev.reasoning ?? "").Trim();
-                        int rw = colW - 24;
-                        var rlines = TextLayouter.Layout(LayoutG, rt, thinkBodyFont, Math.Max(80, rw - 12), thinkLineH);
-                        int rh = rlines.Count * thinkLineH + 12;
-                        var rb = new Block();
-                        rb.User = false;
-                        rb.Kind = 3;
-                        rb.Key = hb.Key;
-                        rb.Text = rt;
-                        rb.X = colX + 12;
-                        rb.Y = y;
-                        rb.W = rw;
-                        rb.H = rh;
-                        rb.SelId = hb.Key + "|r";
-                        rb.Lines = rlines;
-                        rb.Font = thinkBodyFont;
-                        rb.LineH = thinkLineH;
-                        rb.TextX = 12;
-                        rb.TextY = 4;
-                        blocks.Add(rb);
-                        y += rh + 8;
-                    }
-                    if (hasSteps)
-                    {
-                        int bh = ev.steps.Count * 24 + 4;
-                        var tb = new Block();
-                        tb.User = false;
-                        tb.Kind = 2;
-                        tb.Key = hb.Key;
-                        tb.Steps = ev.steps;
-                        tb.X = colX + 12;
-                        tb.Y = y;
-                        tb.W = colW - 20;
-                        tb.H = bh;
-                        blocks.Add(tb);
-                        y += bh + 8;
-                    }
-                    y += 2;
+                    string tx = (a.Text ?? a.Ev.reasoning ?? "").Trim();
+                    if (tx.Length == 0) continue;
+                    var it = new ProcItem { Type = 0, Ev = a.Ev, text = a.Text, StartMs = a.StartMs, EndMs = a.EndMs, Running = a.Running };
+                    string key = "VR:" + ThinkKey(a.Ev) + "|" + (seq++);
+                    AddReasonRow(it, key, true, ref y, colX, colW, a.Text);
+                    continue;
                 }
-                if (!string.IsNullOrEmpty(ev.text)) AddReplyBlocks(ev, colX, colW, ref y, true);
+                if (a.Step != null)
+                {
+                    var one = new List<TraceStep>();
+                    one.Add(a.Step);
+                    string sk = "VS:" + ThinkKey(a.Ev) + "|" + (seq++);
+                    AddStepsList(one, sk, ref y, colX, colW, turn.Live && P_LiveAutoDetail);
+                }
             }
+        }
+
+        // 渲染一个过程组（对齐 DSH ChatGroupSeat）：组头（详细模式运行中隐藏）+ 可收起正文（限高、组内滚动）
+        private void RenderProcGroup(ProcGroup g, TurnInfo turn, int colX, int colW, ref int y)
+        {
+            bool detailedRunning = transcriptView == "detailed" && turn.Live;
+            bool open = detailedRunning || GroupExpanded(g, turn);
+            if (!detailedRunning) AddGroupHeader(g, open, ref y, colX, colW);
+            if (!open)
+            {
+                // 未渲染的组不保留窗口峰值与过渡状态，下次打开重新开始
+                groupPeakH.Remove(g.Key);
+                ClearGroupAnim(g.Key);
+                y += 4;
+                return;
+            }
+            int bodyStart = blocks.Count;
+            int bodyY0 = y;
+            if (detailedRunning) ClearGroupAnim(g.Key);
+            // 对齐 DSH：运行中不再输出「当前阶段：… / 第 N 轮模型调用 · 已持续 X / 模型尚未返回内容…」三行说明。
+            // 标准模式下阶段信息由组头（LiveGroupTitle：正在分析请求 · <detail>）承担，详细模式运行中不画组头，
+            // 底部由 AddRunningStatus（深度求索中，用时 N 秒 ···）承担；没有内容时这里保持空白，不再自造说明块。
+            bool liveAutoTool = !g.Closed && P_LiveProcessDetail;
+            for (int ii = 0; ii < g.Items.Count; ii++)
+            {
+                var it = g.Items[ii];
+                if (it.Type == 0)
+                    AddReasonRow(it, "R:" + g.Key + "|" + ii, P_LiveProcessDetail && ReasonLive(it), ref y, colX, colW, it.text);
+                else
+                    AddStepsList(it.Steps ?? it.Ev.steps, "S:" + g.Key + "|" + ii, ref y, colX, colW, liveAutoTool);
+            }
+            int bodyY1 = y;
+            // 组正文限高：分组模式（简洁/标准/详细历史）展开的组正文 min(400px, 50vh)，内部滚动 + 上下 24px 渐隐；
+            // 详细模式运行中不限高（DSH：detailed 运行中不设组级限高）
+            if (!detailedRunning && bodyY1 > bodyY0)
+            {
+                int maxH = Math.Min(GroupCapMax, Math.Max(120, ClientSize.Height / 2));
+                // 流式聚焦增强：整组正文一起参与限高滚动；展开的思考正文另有自己的可视区滚动（见 AddReasonRow / TryScrollReasonBody），
+                // 这里不把组开头标题排除出滚动区，也不做标题吸顶，避免后面的兄弟折叠项看起来像它的子项
+                int contentTop = bodyY0;
+                int contentH = bodyY1 - contentTop;
+                int avail = maxH;
+                // 流式聚焦增强：运行中的组窗口只增不减（保持出现过的最大高度），切换思考/工具时外层不因窗口变矮回滚
+                int targetH;
+                if (!g.Closed)
+                {
+                    int curH = Math.Min(contentH, avail);
+                    int peak;
+                    groupPeakH.TryGetValue(g.Key, out peak);
+                    if (curH > peak) { peak = curH; groupPeakH[g.Key] = peak; }
+                    if (peak > avail) peak = avail;
+                    targetH = peak;
+                }
+                else
+                {
+                    groupPeakH.Remove(g.Key);
+                    targetH = Math.Min(contentH, avail);
+                }
+                int dispH = StepGroupHeight(g.Key, targetH);
+                if (contentH > avail || dispH > contentH)
+                {
+                    int maxScroll = Math.Max(0, contentH - dispH);
+                    int sc;
+                    bool follow;
+                    bool hasSaved = groupScroll.TryGetValue(g.Key, out sc);
+                    if (!groupFollow.TryGetValue(g.Key, out follow)) follow = !g.Closed;
+                    if (!hasSaved) sc = follow ? maxScroll : 0;
+                    if (follow) sc = maxScroll;
+                    if (sc > maxScroll) sc = maxScroll;
+                    if (sc < 0) sc = 0;
+                    var clip = new GroupClip { Key = g.Key, Y = contentTop, H = dispH, ContentH = contentH, Scroll = sc, Follow = follow, Live = !g.Closed };
+                    int cid = groupClips.Count;
+                    groupClips.Add(clip);
+                    for (int bi = bodyStart; bi < blocks.Count; bi++) blocks[bi].ClipId = cid;
+                    groupScroll[g.Key] = sc;
+                    groupFollow[g.Key] = follow;
+                    y = contentTop + dispH;
+                }
+                else y = bodyY1;
+            }
+            y += 4;
         }
 
         private void Recalc()
@@ -5128,6 +6531,12 @@ namespace HalcyonDesktop
             int colW = ColWidth();
             if (DshMode)
             {
+                groupClips.Clear();
+                liveReasonKeys.Clear();
+                groupAnimPending = false;
+                rowAnimSeen.Clear();
+                stepCacheSeen.Clear();
+                rowAnimPending = false;
                 int dmax = (int)(colW * 0.68) - 32;
                 if (dmax < 60) dmax = 60;
                 var turns = BuildTurns();
@@ -5137,64 +6546,57 @@ namespace HalcyonDesktop
                     for (int ei = turn.Start; ei < turn.End; ei++)
                     {
                         var uev = events[ei];
-                        if (uev.role == "user") AddUserBubble(uev, dmax, colX, colW, ref y);
+                        if (uev.role == "user" && !uev.steered) AddUserBubble(uev, dmax, colX, colW, ref y);
                     }
-                    if (turn.Assistants.Count == 0) continue;
-                    if (!turn.HasProcess)
+                    if (turn.Assistants.Count == 0)
                     {
-                        foreach (var a in turn.Assistants)
-                            if (!string.IsNullOrEmpty(a.text)) AddReplyBlocks(a, colX, colW, ref y, true);
+                        for (int ei = turn.Start; ei < turn.End; ei++)
+                            if (events[ei].steered) AddUserBubble(events[ei], dmax, colX, colW, ref y);
                         continue;
                     }
-                    if (transcriptView == "verbose")
-                    {
-                        RenderVerboseTurn(turn, colX, colW, ref y);
-                        continue;
-                    }
+                    bool verbose = transcriptView == "verbose";
+                    bool foldable = TurnFoldable(turn);
                     bool expanded = TurnExpanded(turn, ti, turns.Count);
-                    AddFoldRow(turn, expanded, ref y, colX, colW);
+                    // 整轮控件行：仅已结束轮次显示（运行中由底部运行状态行承担）；没有过程内容时只有标题、不可收起
+                    if (!turn.Live && !verbose && turn.HasProcess) AddFoldRow(turn, expanded, foldable, ref y, colX, colW);
                     var groups = BuildTurnGroups(turn);
+                    if (verbose)
+                    {
+                        // 完全展开：无组头、不折叠，思考行与工具行按时间顺序平铺
+                        RenderVerboseTurn(turn, colX, colW, ref y);
+                        if (turn.Live) AddRunningStatus(turn, ref y, colX, colW);
+                        y += 4;
+                        continue;
+                    }
                     if (!expanded)
                     {
-                        // 收起后按设置保留回复：全部回复 / 仅最终回答
+                        // 整轮收起：过程组头、过程正文（含工具前过程段）全部隐藏；插话气泡保留；回复按设置保留（全部回复 / 仅最终回答）
                         foreach (var g in groups)
                         {
+                            if (g.IsSteer) { AddUserBubble(g.SteerEv, dmax, colX, colW, ref y); continue; }
                             if (!g.IsReply) continue;
-                            if (foldedReplies == "all" || g.IsFinalReply)
-                                AddReplyBlocks(g.ReplyEv, colX, colW, ref y, true);
+                            if (foldedReplies == "all" || g.IsFinalReply) AddReplyBlocks(g.ReplyEv, colX, colW, ref y, true);
                         }
                         y += 6;
                         continue;
                     }
                     foreach (var g in groups)
                     {
-                        if (g.IsReply)
-                        {
-                            AddReplyBlocks(g.ReplyEv, colX, colW, ref y, true);
-                            continue;
-                        }
-                        bool gExp = GroupExpanded(g, turn);
-                        AddGroupHeader(g, gExp, ref y, colX, colW);
-                        if (gExp)
-                        {
-                            for (int ii = 0; ii < g.Items.Count; ii++)
-                            {
-                                var it = g.Items[ii];
-                                if (it.Type == 0)
-                                    AddReasonRow(it.Ev, "R:" + g.Key + "|" + ii, IsLiveEv(it.Ev), ref y, colX, colW);
-                                else
-                                    AddStepsList(it.Ev.steps, "S:" + g.Key + "|" + ii, ref y, colX, colW);
-                            }
-                        }
-                        else if (SettledPreview && !g.Live && !string.IsNullOrEmpty(g.Preview))
-                        {
-                            AddReasonPreview(g, ref y, colX, colW);
-                        }
-                        y += 4;
+                        if (g.IsSteer) { AddUserBubble(g.SteerEv, dmax, colX, colW, ref y); continue; }
+                        if (g.IsInterim) { AddReplyBlocks(g.InterimEv, colX, colW, ref y, false); continue; }
+                        if (g.IsReply) { AddReplyBlocks(g.ReplyEv, colX, colW, ref y, true); continue; }
+                        RenderProcGroup(g, turn, colX, colW, ref y);
                     }
+                    if (turn.Live) AddRunningStatus(turn, ref y, colX, colW);
                     y += 4;
                 }
+                PruneRevealState();
+                PruneGroupCaches(turns);
+                PruneRowAnim();
                 SetContentHeight(y + 10);
+                // 恢复 Halcyon 原版的过渡动画与动态省略点驱动：新块 260ms 淡入 + 动画定时器同步（此前 DSH 分支提前 return 漏掉了）
+                TrackFade();
+                SyncAnimTimer();
                 // 工作模式重排（展开/收起折叠项、新消息等）后同步刷新搜索命中，避免旧下标框到“已完成”折叠行
                 if (searchQuery.Length > 0)
                 {
@@ -5295,7 +6697,10 @@ namespace HalcyonDesktop
                 selAId = selBId = id;
                 selAOff = selBOff = off;
                 selDragging = true;
+                selDragPoint = e.Location;
+                selAutoKey = null; selAutoCarry = 0; selAutoLastAt = 0;
                 Capture = true;
+                SyncAnimTimer();
                 Invalidate();
             }
             else if (selAId != null)
@@ -5309,6 +6714,29 @@ namespace HalcyonDesktop
         {
             if (selDragging)
             {
+                selDragPoint = e.Location;
+                // 展开的思考正文：指针拖出正文可视区且正文还能朝该方向滚时，焦点先钉在可视区边缘行，
+                // 由帧循环 StepSelAutoScroll 滚正文并推进选区
+                Block db = DragBodyFor(e.Location);
+                if (db != null)
+                {
+                    GroupClip dclip = ClipOf(db);
+                    var dvp = BodyViewport(db, dclip);
+                    if (e.Location.Y < dvp.Top || e.Location.Y >= dvp.Bottom)
+                    {
+                        int dd = e.Location.Y < dvp.Top ? -1 : 1;
+                        string dbk = db.SelId ?? db.Key;
+                        int dcur = ReasonBodyScrollOf(db);
+                        int dmax = Math.Max(0, db.FullH - db.H);
+                        if ((dd < 0 && dcur > 0) || (dd > 0 && dcur < dmax))
+                        {
+                            int cy = dd < 0 ? dvp.Top : dvp.Bottom - 1;
+                            FocusBodyAt(db, dclip, e.Location.X, cy);
+                            Invalidate();
+                            return;
+                        }
+                    }
+                }
                 string sid; int soff;
                 if (HitText(e.Location, out sid, out soff))
                 {
@@ -5370,8 +6798,11 @@ namespace HalcyonDesktop
             if (selDragging)
             {
                 selDragging = false;
+                selDragPoint = Point.Empty;
+                selAutoKey = null; selAutoCarry = 0; selAutoLastAt = 0;
                 Capture = false;
                 if (selAId == selBId && selAOff == selBOff) { selAId = selBId = null; }
+                SyncAnimTimer();
                 Invalidate();
             }
             base.OnMouseUp(e);
@@ -5389,28 +6820,493 @@ namespace HalcyonDesktop
             }
             string k = HitThink(e.Location);
             if (k == null) return;
-            if (k.StartsWith("T:"))
+            if (k.StartsWith("ST:"))
+            {
+                bool curS;
+                if (!stepOpen.TryGetValue(k, out curS))
+                {
+                    // 首次点击按该行当前显示的开合状态翻转（自动展开的运行中工具行首次点击即收起）
+                    curS = false;
+                    foreach (var b in blocks)
+                    {
+                        if (b.Kind != 2 || b.StepRows == null) continue;
+                        foreach (var rl in b.StepRows) if (rl.Key == k) { curS = rl.Open; break; }
+                    }
+                }
+                stepOpen[k] = !curS;
+            }
+            else if (k.StartsWith("T:"))
             {
                 var tb = FindBlockByKey(k);
                 bool curT = tb != null && tb.Open;
-                turnOpen[k] = !curT;
+                bool next = !curT;
+                turnOpen[k] = next;
+                string tk = k.Substring(2);
+                if (!next)
+                {
+                    // 整轮收起会重置内部组/思考/工具的展开状态（对齐 DSH）
+                    ResetInnerOpenStates(tk);
+                }
             }
             else if (k.StartsWith("G:"))
             {
                 var gb = FindBlockByKey(k);
                 bool curG = gb != null && gb.Open;
-                groupOpen[k] = !curG;
+                bool nextG = !curG;
+                groupOpen[k] = nextG;
+                string gk = k.Substring(2);
+                if (nextG)
+                {
+                    // 打开运行中的组：定位到底部并跟随增长；打开已结束的组：从顶部开始
+                    bool live = gb != null && gb.Live;
+                    groupFollow[gk] = live;
+                    if (!live) groupScroll[gk] = 0;
+                }
             }
             else
             {
                 bool cur;
-                if (!thinkOpen.TryGetValue(k, out cur)) cur = IsThinkOpenKey(k, false);
+                if (!thinkOpen.TryGetValue(k, out cur))
+                {
+                    // 首次点击必须按该行当前（默认）开合状态翻转：流式段默认展开时首次点击应收起
+                    cur = false;
+                    foreach (var b in blocks) if (b.Kind == 1 && b.Key == k) { cur = b.Open; break; }
+                }
                 thinkOpen[k] = !cur;
             }
             bool stick = AtBottom();
             Recalc();
+            // 点开「已完成」时同步展开该轮的过程组：一次点击直接看到过程内容，之后仍可单独收起某个组
+            if (k.StartsWith("T:") && turnOpen.ContainsKey(k) && turnOpen[k])
+            {
+                string tk = k.Substring(2);
+                bool changed = false;
+                foreach (var b in blocks)
+                    if (b.Kind == 7 && b.Key != null && b.Key.Contains(tk) && !groupOpen.ContainsKey(b.Key))
+                    { groupOpen[b.Key] = true; changed = true; }
+                if (changed) Recalc();
+            }
             if (stick) ScrollToBottom();
             Invalidate();
+        }
+
+        private void ResetInnerOpenStates(string turnKey)
+        {
+            var dead = new List<string>();
+            foreach (var kv in groupOpen) if (kv.Key.Contains(turnKey)) dead.Add(kv.Key);
+            foreach (var d in dead) { groupOpen.Remove(d); groupScroll.Remove(d.Substring(2)); groupFollow.Remove(d.Substring(2)); }
+            dead.Clear();
+            foreach (var kv in thinkOpen) if (kv.Key.Contains(turnKey)) dead.Add(kv.Key);
+            foreach (var d in dead) thinkOpen.Remove(d);
+            dead.Clear();
+            foreach (var kv in stepOpen) if (kv.Key.Contains(turnKey)) dead.Add(kv.Key);
+            foreach (var d in dead) stepOpen.Remove(d);
+            dead.Clear();
+            foreach (var kv in reasonBodyScroll) if (kv.Key.Contains(turnKey)) dead.Add(kv.Key);
+            foreach (var d in dead) { reasonBodyScroll.Remove(d); reasonBodyMax.Remove(d); }
+        }
+
+        // 限高组内部滚动（DSH：滚轮在组正文上时滚动组内，到达边缘后交给外层）
+        // 鼠标悬停在展开步骤卡的输入/输出/终端分区内时，优先滚动该分区（到边界后交还外层滚动，与浏览器一致）
+        private double stepWheelCarry = 0;
+        private double groupWheelCarry = 0;
+
+        private bool TryScrollStepDetail(Point p, int delta)
+        {
+            if (!DshMode) return false;
+            int wyRaw = p.Y + scrollY;
+            foreach (var b in blocks)
+            {
+                if (b.Kind != 2 || b.StepRows == null) continue;
+                GroupClip clip = (b.ClipId >= 0 && b.ClipId < groupClips.Count) ? groupClips[b.ClipId] : null;
+                if (clip != null && (wyRaw < clip.Y || wyRaw >= clip.Y + clip.H)) continue;
+                int wy = wyRaw + (clip != null ? clip.Scroll : 0);
+                if (wy < b.Y || wy > b.Y + b.H || p.X < b.X - 2 || p.X > b.X + b.W + 2) continue;
+                foreach (var rl in b.StepRows)
+                {
+                    if (!rl.Open) continue;
+                    int cardTop = b.Y + rl.DetailY;
+                    if (wy < cardTop || wy > cardTop + rl.DetailH) continue;
+                    string suffix = null;
+                    int contentH = 0, viewH = 0;
+                    if (rl.TermCard)
+                    {
+                        int cmdSecH = rl.TermContentH > 0 ? rl.TermOutTop - 9 : rl.DetailH;
+                        if (wy - cardTop >= 8 && wy - cardTop <= cmdSecH - 8)
+                        {
+                            suffix = "|tcmd"; contentH = (rl.TermLines != null ? rl.TermLines.Count : 0) * (rl.LineH > 0 ? rl.LineH : thinkLineH); viewH = cmdSecH - 16;
+                        }
+                        else if (rl.TermContentH > 0 && wy >= cardTop + rl.TermOutTop && wy <= cardTop + rl.TermOutTop + rl.TermViewH)
+                        {
+                            suffix = "|tout"; contentH = rl.TermContentH; viewH = rl.TermViewH;
+                        }
+                    }
+                    else
+                    {
+                        if (rl.HasIn && wy >= cardTop + rl.InViewTop && wy <= cardTop + rl.InViewTop + rl.InViewH)
+                        {
+                            suffix = "|in"; contentH = rl.InContentH; viewH = rl.InViewH;
+                        }
+                        else if (rl.HasOut && wy >= cardTop + rl.OutViewTop && wy <= cardTop + rl.OutViewTop + rl.OutViewH)
+                        {
+                            suffix = "|out"; contentH = rl.OutContentH; viewH = rl.OutViewH;
+                        }
+                    }
+                    if (suffix == null) return false;
+                    int stepPx = WheelUtil.Px(delta, 36, ref stepWheelCarry);
+                    if (stepPx == 0) return true;   // 小增量累计中，先吞掉，避免落到外层滚动
+                    int maxSc = Math.Max(0, contentH - viewH);
+                    int cur = GetStepIoScroll(rl.Key + suffix);
+                    int ns = Math.Max(0, Math.Min(maxSc, cur - stepPx));
+                    if (ns == cur) return false;   // 已到顶/底，交给外层限高组或会话列表滚动
+                    stepIoScroll[rl.Key + suffix] = ns;
+                    Invalidate();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 流式思考正文已揭示文字对应的竖条高度：按行内已揭示比例平滑增长，
+        // 文字还没冒出来时紫条不会先按整个可视区高度伸到底
+        private int ReasonBodyRevealBarH(Block b)
+        {
+            int lh = b.LineH > 0 ? b.LineH : thinkLineH;
+            int fullBar = Math.Max(4, Math.Min(b.FullH > 0 ? b.FullH : b.H, b.H) - 8);
+            if (b.RevealChars < 0 || b.Lines == null || b.Lines.Count == 0) return fullBar;
+            int reveal = b.RevealChars;
+            double linePos = 0;
+            for (int i = 0; i < b.Lines.Count; i++)
+            {
+                var ln = b.Lines[i];
+                if (ln.DispLen <= 0) continue;
+                if (reveal <= ln.Start) break;
+                int inLine = reveal - ln.Start;
+                if (inLine >= ln.DispLen) linePos += 1;
+                else { linePos += (double)inLine / ln.DispLen; break; }
+            }
+            int h = (int)Math.Round(linePos * lh) + 4;
+            if (h < 4) h = 4;
+            if (h > fullBar) h = fullBar;
+            return h;
+        }
+
+        // 思考正文内部滚动偏移（已按当前可视区高度夹紧）
+        private int ReasonBodyScrollOf(Block b)
+        {
+            if (b == null || b.Kind != 3 || b.FullH <= b.H) return 0;
+            int sc;
+            string bk = b.SelId ?? b.Key;
+            if (bk == null || !reasonBodyScroll.TryGetValue(bk, out sc)) return 0;
+            int maxSc = Math.Max(0, b.FullH - b.H);
+            if (sc < 0) sc = 0;
+            if (sc > maxSc) sc = maxSc;
+            return sc;
+        }
+
+        // 指针下可内部滚动的思考正文块（在组窗口内且落在正文可视区内）
+        private Block ReasonBodyAt(Point p)
+        {
+            int wyRaw = p.Y + scrollY;
+            foreach (var b in blocks)
+            {
+                if (b.Kind != 3 || b.FullH <= b.H) continue;
+                GroupClip clip = (b.ClipId >= 0 && b.ClipId < groupClips.Count) ? groupClips[b.ClipId] : null;
+                if (clip != null && (wyRaw < clip.Y || wyRaw >= clip.Y + clip.H)) continue;
+                int wy = wyRaw + (clip != null ? clip.Scroll : 0);
+                if (wy < b.Y || wy > b.Y + b.H || p.X < b.X - 4 || p.X > b.X + b.W + 4) continue;
+                return b;
+            }
+            return null;
+        }
+
+        // 这条思考正文所属的折叠项标题块（Kind==1，同 Key、同限高组）
+        private Block ReasonHeaderOf(Block body)
+        {
+            if (body == null) return null;
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                var h = blocks[i];
+                if (h.Kind == 1 && h.ClipId == body.ClipId && h.Key == body.Key) return h;
+            }
+            return null;
+        }
+
+        // 鼠标在展开的思考正文上滚轮时，先滚正文自己的可视区；到顶/底或指针在正文之外时交还给限高组/外层。
+        // 向上滚（反向）时如果这条正文所属的折叠项标题已经被限高组滚出窗口（组滚动位置大于标题在组内偏移，
+        // 比如组跟随底部、或之前滚到底把组带走），先把限高组滚回让标题露出来，再滚正文；
+        // 不用把正文一路滚回顶才轮到组滚动、标题才出现。
+        private bool TryScrollReasonBody(Point p, int delta)
+        {
+            if (!DshMode) return false;
+            var b = ReasonBodyAt(p);
+            if (b == null) return false;
+            GroupClip clip = (b.ClipId >= 0 && b.ClipId < groupClips.Count) ? groupClips[b.ClipId] : null;
+            string bk = b.SelId ?? b.Key;
+            int maxSc = Math.Max(0, b.FullH - b.H);
+            int cur = ReasonBodyScrollOf(b);
+            if (clip != null && delta > 0)
+            {
+                var hb = ReasonHeaderOf(b);
+                if (hb != null)
+                {
+                    int anchor = Math.Max(0, hb.Y - clip.Y);   // 标题完整露出时组最多能滚到这里
+                    if (clip.Scroll > anchor)
+                    {
+                        int gpx = WheelUtil.Px(delta, 72, ref groupWheelCarry);
+                        if (gpx == 0) return true;
+                        int maxG = Math.Max(0, clip.ContentH - clip.H);
+                        int gns = Math.Max(anchor, clip.Scroll - gpx);
+                        if (gns > maxG) gns = maxG;
+                        if (gns != clip.Scroll)
+                        {
+                            clip.Scroll = gns;
+                            clip.Follow = gns >= maxG - 6;
+                            groupScroll[clip.Key] = gns;
+                            groupFollow[clip.Key] = clip.Follow;
+                            Invalidate();
+                        }
+                        return true;
+                    }
+                }
+            }
+            int bodyPx = WheelUtil.Px(delta, 48, ref reasonBodyWheelCarry);
+            if (bodyPx == 0) return true;   // 小增量累计中，先吞掉，避免落到外层滚动
+            int ns = Math.Max(0, Math.Min(maxSc, cur - bodyPx));
+            if (ns == cur) return false;   // 已到顶/底，交给限高组或会话列表滚动
+            reasonBodyScroll[bk] = ns;
+            reasonBodyMax[bk] = maxSc;
+            Invalidate();
+            return true;
+        }
+
+        // ===== 拖拽选择自动滚动 =====
+        // 拖拽选择时指针进入滚动容器的上/下边缘带（或拖出容器外）就逐帧滚动，速度随深入程度递增并封顶。
+        // 优先滚展开的思考正文自己的可视区，其次限高组窗口，最后整个会话列表。
+        private Block FindSelBlock(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            for (int i = 0; i < blocks.Count; i++) if (blocks[i].SelId == id) return blocks[i];
+            return null;
+        }
+
+        private GroupClip ClipOf(Block b)
+        {
+            if (!DshMode || b == null || b.ClipId < 0 || b.ClipId >= groupClips.Count) return null;
+            return groupClips[b.ClipId];
+        }
+
+        // 思考正文可视区的屏幕矩形（与所属限高组窗口取交集）
+        private Rectangle BodyViewport(Block b, GroupClip clip)
+        {
+            int by = b.Y - scrollY - (clip != null ? clip.Scroll : 0);
+            var r = new Rectangle(0, by, Math.Max(1, ClientSize.Width), Math.Max(0, b.H));
+            if (clip != null)
+            {
+                var cr = new Rectangle(0, clip.Y - scrollY, Math.Max(1, ClientSize.Width), Math.Max(0, clip.H));
+                r = Rectangle.Intersect(r, cr);
+            }
+            return r;
+        }
+
+        // 拖拽中可自动滚动的思考正文块：锚点或焦点是正文，且指针在它可视区外或落在可视区上下边缘带内
+        private Block DragBodyFor(Point p)
+        {
+            if (!DshMode) return null;
+            Block ab = FindSelBlock(selAId);
+            if (ab != null && ab.Kind == 3 && ab.FullH > ab.H)
+            {
+                var vp = BodyViewport(ab, ClipOf(ab));
+                if (vp.Height > 0 && (p.Y < vp.Top || p.Y >= vp.Bottom || SelEdgeDir(p.Y, vp.Top, vp.Bottom) != 0)) return ab;
+            }
+            Block fb = FindSelBlock(selBId);
+            if (fb != null && fb.Kind == 3 && fb.FullH > fb.H)
+            {
+                var vp = BodyViewport(fb, ClipOf(fb));
+                if (vp.Height > 0 && (p.Y < vp.Top || p.Y >= vp.Bottom || SelEdgeDir(p.Y, vp.Top, vp.Bottom) != 0)) return fb;
+            }
+            return null;
+        }
+
+        // 指针在边缘带内返回方向：-1 向上滚，+1 向下滚，0 不滚
+        private static int SelEdgeDir(int y, int top, int bot)
+        {
+            if (y < top + SelScrollEdge) return -1;
+            if (y >= bot - SelScrollEdge) return 1;
+            return 0;
+        }
+
+        private static double SelEdgeSpeed(int y, int boundary, int dir)
+        {
+            double depth = dir > 0 ? (y - (boundary - SelScrollEdge)) : ((boundary + SelScrollEdge) - y);
+            if (depth < 0) depth = 0;
+            if (depth > SelScrollRampPx) depth = SelScrollRampPx;
+            return SelScrollMinSpeed + (SelScrollMaxSpeed - SelScrollMinSpeed) * (depth / SelScrollRampPx);
+        }
+
+        // 按帧间隔累计位移（px/s → px），单帧位移封顶；切换滚动目标时清零
+        private int SelTakeStep(string key, double speed, double dtMs)
+        {
+            if (key != selAutoKey) { selAutoKey = key; selAutoCarry = 0; }
+            selAutoCarry += speed * dtMs / 1000.0;
+            int step = (int)selAutoCarry;
+            if (step <= 0) return 0;
+            if (step > SelScrollMaxStep) step = SelScrollMaxStep;
+            selAutoCarry -= step;
+            if (selAutoCarry > 2) selAutoCarry = 2;
+            return step;
+        }
+
+        // 拖拽滚动后指针下的文字位置变了：把焦点钉在正文可视区内的指定行
+        private void FocusBodyAt(Block b, GroupClip clip, int x, int screenY)
+        {
+            if (b == null || b.SelId == null) return;
+            int gsc = clip != null ? clip.Scroll : 0;
+            int wy = screenY + scrollY + gsc;
+            int cx = Math.Max(b.X, Math.Min(b.X + b.W, x));
+            int off = OffsetAt(b, cx, wy);
+            if (selBId != b.SelId || selBOff != off) { selBId = b.SelId; selBOff = off; }
+        }
+
+        private void RefreshSelFocusAt(Point p)
+        {
+            string sid; int soff;
+            if (HitText(p, out sid, out soff))
+            {
+                if (sid != selBId || soff != selBOff) { selBId = sid; selBOff = soff; }
+            }
+        }
+
+        private void StepSelAutoScroll(long now)
+        {
+            if (!selDragging || blocks.Count == 0)
+            {
+                selAutoKey = null; selAutoCarry = 0; selAutoLastAt = 0;
+                return;
+            }
+            double dt = selAutoLastAt > 0 ? (now - selAutoLastAt) : 33.0;
+            if (dt < 4) dt = 4;
+            if (dt > 80) dt = 33;   // 卡顿/休眠后不按大间隔猛跳
+            selAutoLastAt = now;
+            Point p = selDragPoint;
+
+            // 1) 展开的思考正文自己的可视区
+            Block db = DragBodyFor(p);
+            if (db != null)
+            {
+                GroupClip clip = ClipOf(db);
+                var vp = BodyViewport(db, clip);
+                int d = SelEdgeDir(p.Y, vp.Top, vp.Bottom);
+                if (d != 0)
+                {
+                    string bk = db.SelId ?? db.Key;
+                    int cur = ReasonBodyScrollOf(db);
+                    int maxSc = Math.Max(0, db.FullH - db.H);
+                    if ((d < 0 && cur > 0) || (d > 0 && cur < maxSc))
+                    {
+                        double sp = SelEdgeSpeed(p.Y, d > 0 ? vp.Bottom : vp.Top, d);
+                        int step = SelTakeStep("b:" + bk, sp, dt);
+                        if (step <= 0) return;   // 本帧累计不足 1px，等下一帧，别落到外层
+                        int ns = Math.Max(0, Math.Min(maxSc, cur + d * step));
+                        if (ns != cur)
+                        {
+                            reasonBodyScroll[bk] = ns;
+                            reasonBodyMax[bk] = maxSc;
+                            int cy = p.Y < vp.Top ? vp.Top : (p.Y >= vp.Bottom ? vp.Bottom - 1 : p.Y);
+                            FocusBodyAt(db, clip, p.X, cy);
+                            Invalidate();
+                        }
+                        return;
+                    }
+                    // 正文已滚到这一侧的尽头：继续看外层能不能滚
+                }
+            }
+
+            // 2) 限高组窗口
+            Block fb = FindSelBlock(selBId) ?? FindSelBlock(selAId);
+            if (fb == null) return;
+            GroupClip gc = ClipOf(fb);
+            if (gc != null)
+            {
+                int top = gc.Y - scrollY, bot = top + gc.H;
+                int d = SelEdgeDir(p.Y, top, bot);
+                if (d != 0)
+                {
+                    int maxSc = Math.Max(0, gc.ContentH - gc.H);
+                    if ((d < 0 && gc.Scroll > 0) || (d > 0 && gc.Scroll < maxSc))
+                    {
+                        double sp = SelEdgeSpeed(p.Y, d > 0 ? bot : top, d);
+                        int step = SelTakeStep("g:" + gc.Key, sp, dt);
+                        if (step <= 0) return;
+                        int ns = Math.Max(0, Math.Min(maxSc, gc.Scroll + d * step));
+                        if (ns != gc.Scroll)
+                        {
+                            gc.Scroll = ns;
+                            gc.Follow = ns >= maxSc - 6;
+                            groupScroll[gc.Key] = ns;
+                            groupFollow[gc.Key] = gc.Follow;
+                            int cy = p.Y < top ? top + 1 : (p.Y >= bot ? bot - 1 : p.Y);
+                            RefreshSelFocusAt(new Point(p.X, cy));
+                            Invalidate();
+                        }
+                        return;
+                    }
+                }
+            }
+
+            // 3) 整个会话列表
+            int od = SelEdgeDir(p.Y, 0, ClientSize.Height);
+            if (od != 0)
+            {
+                bool can = od < 0 ? scrollY > 0 : scrollY < MaxScroll;
+                if (can)
+                {
+                    double sp = SelEdgeSpeed(p.Y, od > 0 ? ClientSize.Height : 0, od);
+                    int step = SelTakeStep("o", sp, dt);
+                    if (step <= 0) return;
+                    int ns = Math.Max(0, Math.Min(MaxScroll, scrollY + od * step));
+                    if (ns != scrollY)
+                    {
+                        scrollY = ns;
+                        int cy = p.Y < 0 ? 1 : (p.Y >= ClientSize.Height ? ClientSize.Height - 1 : p.Y);
+                        RefreshSelFocusAt(new Point(p.X, cy));
+                        Invalidate();
+                    }
+                    return;
+                }
+            }
+            selAutoKey = null;
+            selAutoCarry = 0;
+        }
+
+        protected override bool HandleWheel(Point p, int delta)
+        {
+            if (TryScrollStepDetail(p, delta)) return true;
+            if (TryScrollReasonBody(p, delta)) return true;
+            if (DshMode && groupClips.Count > 0)
+            {
+                int wy = p.Y + scrollY;
+                for (int i = 0; i < groupClips.Count; i++)
+                {
+                    var c = groupClips[i];
+                    if (wy < c.Y || wy >= c.Y + c.H) continue;
+                    int maxScroll = Math.Max(0, c.ContentH - c.H);
+                    if (maxScroll <= 0) break;
+                    int ns = c.Scroll - WheelUtil.Px(delta, 72, ref groupWheelCarry);
+                    if (ns < 0) ns = 0;
+                    if (ns > maxScroll) ns = maxScroll;
+                    if (ns != c.Scroll)
+                    {
+                        c.Scroll = ns;
+                        c.Follow = ns >= maxScroll - 6;
+                        groupScroll[c.Key] = ns;
+                        groupFollow[c.Key] = c.Follow;
+                        Invalidate();
+                    }
+                    return true;
+                }
+            }
+            return base.HandleWheel(p, delta);
         }
 
         private void DrawEmpty(Graphics g)
@@ -5435,6 +7331,46 @@ namespace HalcyonDesktop
             TextRenderer.DrawText(g, h2, emptySub, new Point(cx - s2.Width / 2, cy + 58 + s1.Height + 6), Theme.TextTer, TextFormatFlags.NoPadding);
         }
 
+        // 找限高组顶部第一条完整可见行（被顶边裁断的半行跳过），返回行顶/行底屏幕坐标
+        private bool GroupTopLineBounds(int cid, GroupClip clip, int sy, out int lineTop, out int lineBottom)
+        {
+            lineTop = lineBottom = 0;
+            int clipTop = clip.Y + sy;
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                var b = blocks[i];
+                if (b.ClipId != cid) continue;
+                int by = b.Y + sy - clip.Scroll;
+                if (by + b.H <= clipTop) continue;
+                if (b.Lines != null && b.Lines.Count > 0)
+                {
+                    int lh = b.LineH > 0 ? b.LineH : msgLineH;
+                    int bsc = ReasonBodyScrollOf(b);   // 正文内部滚动：行位置要减掉正文自己的滚动偏移
+                    int vpBot = by + b.H;
+                    for (int li = 0; li < b.Lines.Count; li++)
+                    {
+                        var ln = b.Lines[li];
+                        if (ln.DispLen <= 0) continue;
+                        int ly = by + b.TextY + ln.Y - bsc;
+                        if (ly < clipTop) continue;   // 行顶在顶边之上（含被裁断的半行）一律跳过
+                        if (ly >= vpBot) continue;    // 正文可视区之外被裁掉的行不算
+                        lineTop = ly;
+                        lineBottom = ly + lh;
+                        return true;
+                    }
+                    continue;
+                }
+                if (by >= clipTop - 1)
+                {
+                    lineTop = by;
+                    lineBottom = by + Math.Min(b.H, 24);
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
@@ -5449,126 +7385,308 @@ namespace HalcyonDesktop
             }
 
             int sy = -scrollY;
+            int curClip = -1;
+            paintClip = Rectangle.Empty;
             for (int bi = 0; bi < blocks.Count; bi++)
             {
                 var b = blocks[bi];
-                int by = b.Y + sy;
-                if (by + b.H + TimeH < -20 || by > ClientSize.Height + 20) continue;
+                GroupClip clip = (DshMode && b.ClipId >= 0 && b.ClipId < groupClips.Count) ? groupClips[b.ClipId] : null;
+                if (clip != null && curClip != b.ClipId)
+                {
+                    if (curClip >= 0) g.ResetClip();
+                    var clipRect = new Rectangle(0, clip.Y + sy, ClientSize.Width, clip.H);
+                    g.SetClip(clipRect);
+                    paintClip = clipRect;
+                    curClip = b.ClipId;
+                }
+                else if (clip == null && curClip >= 0)
+                {
+                    g.ResetClip();
+                    paintClip = Rectangle.Empty;
+                    curClip = -1;
+                }
+                int by = b.Y + sy - (clip != null ? clip.Scroll : 0);
+                if (clip != null)
+                {
+                    if (by + b.H < clip.Y + sy - 2 || by > clip.Y + sy + clip.H + 2) continue;
+                }
+                else if (by + b.H + TimeH < -20 || by > ClientSize.Height + 20) continue;
+                // 行级动画裁剪：只绘制块内前 ClipH 像素（与限高组裁剪取交集）
+                Rectangle baseClip = clip != null ? new Rectangle(0, clip.Y + sy, ClientSize.Width, clip.H) : Rectangle.Empty;
+                bool blockClipped = b.ClipH >= 0 && b.ClipH < b.H;
+                if (blockClipped)
+                {
+                    var bc = new Rectangle(0, by, ClientSize.Width, Math.Max(1, b.ClipH));
+                    if (!baseClip.IsEmpty) bc = Rectangle.Intersect(bc, baseClip);
+                    if (bc.Width <= 0 || bc.Height <= 0) continue;
+                    g.SetClip(bc);
+                    paintClip = bc;
+                }
                 if (DshMode && !b.User && (b.Kind == 6 || b.Kind == 7))
                 {
                     bool hov = thinkHoverKey == b.Key;
                     Color cc = hov ? Theme.TextSec : Theme.TextTer;
-                    using (var pen = new Pen(cc, 1.4f))
+                    bool showChevron = b.Kind == 7 || b.Foldable;
+                    bool chevronInsteadOfIcon = b.Kind == 7 && (hov || b.Open);
+                    if (b.Kind == 7 && !chevronInsteadOfIcon)
                     {
-                        pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
-                        int cxm = b.X + 4, cym = by + (b.H / 2) - 1;
-                        if (b.Open)
-                            g.DrawLines(pen, new Point[] { new Point(cxm - 3, cym - 2), new Point(cxm, cym + 1), new Point(cxm + 3, cym - 2) });
-                        else
-                            g.DrawLines(pen, new Point[] { new Point(cxm - 2, cym - 3), new Point(cxm + 1, cym), new Point(cxm - 2, cym + 3) });
+                        // 类别图标（DSH：悬停/展开时换成箭头）；运行中组用 Halcyon 主题强调色
+                        DrawActivityIcon(g, b.IconKind, new Rectangle(b.X, by + 4, 16, 16), b.Live ? Theme.Accent : Theme.TextTer);
                     }
-                    int lx6 = b.X + 14 + (b.Live ? 22 : 0);
-                    TextRenderer.DrawText(g, b.Text ?? "", thinkLabelFont, new Rectangle(lx6, by, b.W - (lx6 - b.X), b.H), hov ? Theme.TextSec : Theme.TextTer,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-                    if (b.Live) DrawLiveDots(g, b.X + 14f, by + b.H / 2f, NowMs(), Theme.AccentInk);
-                }
-                else if (DshMode && !b.User && b.Kind == 8)
-                {
-                    // 已结算思考的首行预览（收起时显示）
-                    using (var lb = new SolidBrush(Theme.ThinkLine))
-                        g.FillRectangle(lb, b.X + 16, by + 4, 1, Math.Max(4, b.H - 8));
-                    TextRenderer.DrawText(g, b.Text ?? "", thinkLabelFont, new Rectangle(b.X + 26, by, b.W - 26, b.H), Theme.ThinkText,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                    else if (showChevron)
+                    {
+                        DrawChevron(g, b.X + 8, by + 11, b.Open, cc, 1.4f);
+                    }
+                    int lx6 = b.Kind == 7 ? (b.X + 22) : (b.Foldable ? b.X + 22 : b.X + 2);
+                    var hrect = new Rectangle(lx6, by, Math.Max(10, b.X + b.W - lx6), 24);
+                    Color hcol = b.Kind == 7 && b.Live ? (hov ? Theme.TextPri : Theme.TextSec) : (hov ? Theme.TextSec : Theme.TextTer);
+                    if (b.Kind == 7 && b.Live)
+                    {
+                        // DSH ProcessGroupHeader 的 TextShimmer（运行中组头文字带流光）
+                        TDrawShimmer(g, b.Text ?? "", thinkLabelFont, hrect, hcol, ShimmerHi(), TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis, true);
+                    }
+                    else
+                        TDraw(g, b.Text ?? "", thinkLabelFont, hrect, hcol,
+                            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
                 }
                 else if (DshMode && !b.User && b.Kind == 1)
                 {
-                    bool hov = thinkHoverKey == b.Key;
-                    Color cc = hov ? Theme.TextSec : Theme.TextTer;
-                    if (b.HasBody)
-                    {
-                        using (var pen = new Pen(cc, 1.4f))
-                        {
-                            pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
-                            int cxm = b.X + 4, cym = by + 11;
-                            if (b.Open)
-                                g.DrawLines(pen, new Point[] { new Point(cxm - 3, cym - 2), new Point(cxm, cym + 1), new Point(cxm + 3, cym - 2) });
-                            else
-                                g.DrawLines(pen, new Point[] { new Point(cxm - 2, cym - 3), new Point(cxm + 1, cym), new Point(cxm - 2, cym + 3) });
-                        }
-                    }
-                    string label;
-                    if (b.Live)
-                    {
-                        int sec = (int)(b.ThinkMs / 1000);
-                        label = sec > 0 ? ("深度思考中 · " + sec + " 秒") : "深度思考中…";
-                        if (b.StepCount > 0) label += " · 已行动 " + b.StepCount + " 步";
-                    }
-                    else
-                    {
-                        int sec = (int)Math.Round(b.ThinkMs / 1000.0);
-                        if (b.ThinkMs > 0 && sec < 1) sec = 1;
-                        label = sec > 0 ? ("深度思考了 " + sec + " 秒") : "深度思考";
-                        if (b.StepCount > 0) label += " · " + b.StepCount + " 个行动";
-                    }
-                    int lx = b.HasBody ? b.X + 14 : b.X + 2;
-                    if (b.Live) DrawLiveDots(g, lx, by + b.H / 2f, NowMs(), Theme.AccentInk);
-                    if (b.Live) lx += 22;
-                    TextRenderer.DrawText(g, label, thinkLabelFont, new Rectangle(lx, by, b.W - (lx - b.X), b.H), hov ? Theme.TextSec : Theme.TextTer,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    DrawReasonHeader(g, b, by);
                 }
                 else if (DshMode && !b.User && b.Kind == 3)
                 {
-                    // 思考正文：左侧细竖线 + 低对比度文字，和行动列表区分开
-                    using (var lb = new SolidBrush(Theme.ThinkBodyLine))
-                        g.FillRectangle(lb, b.X + 2, by + 6, 1, Math.Max(4, b.H - 12));
-                    DrawSelectable(g, b, by, thinkBodyFont, Theme.ThinkBodyText);
+                    // 思考正文：左侧竖线 + 低对比度文字；正在流式输出时用 Halcyon 主题色加粗竖线呼应「深度思考中」
+                    // 正文超过可视区高度时自己有内部滚动：滚轮在正文上只滚正文（见 TryScrollReasonBody）
+                    int bodySc = ReasonBodyScrollOf(b);
+                    bool bodyScroll = b.FullH > b.H;
+                    Rectangle prevClip = paintClip;
+                    Rectangle bodyVp = Rectangle.Empty;
+                    if (bodyScroll)
+                    {
+                        bodyVp = new Rectangle(0, by, ClientSize.Width, b.H);
+                        if (!prevClip.IsEmpty) bodyVp = Rectangle.Intersect(bodyVp, prevClip);
+                        if (bodyVp.Width <= 0 || bodyVp.Height <= 0) continue;
+                        g.SetClip(bodyVp);
+                        paintClip = bodyVp;
+                    }
+                    int barH = b.H - 8;
+                    if (b.Live) barH = Math.Min(barH, ReasonBodyRevealBarH(b));
+                    using (var lb = new SolidBrush(b.Live ? Theme.Accent : Theme.ThinkBodyLine))
+                    {
+                        if (b.Live) g.FillRectangle(lb, b.X + 2, by + 4, 2, Math.Max(4, barH));
+                        else g.FillRectangle(lb, b.X + 2, by + 6, 1, Math.Max(4, b.H - 12));
+                    }
+                    DrawSelectable(g, b, by - bodySc, thinkBodyFont, b.Live ? Theme.TextSec : Theme.ThinkBodyText);
+                    if (bodyScroll)
+                    {
+                        // 正文可视区上下 24px 渐隐（与限高组同一套），别让滚动边界把字硬切
+                        int maxSc = Math.Max(0, b.FullH - b.H);
+                        var oldSm3 = g.SmoothingMode;
+                        g.SmoothingMode = SmoothingMode.None;
+                        if (bodySc > 0)
+                        {
+                            int th = Math.Min(GroupCapFade, bodyVp.Height);
+                            var tr = new Rectangle(0, bodyVp.Y, ClientSize.Width, th);
+                            using (var lg = new LinearGradientBrush(new Rectangle(tr.X, tr.Y - 1, tr.Width, tr.Height + 2), Theme.WinBg, Color.FromArgb(0, Theme.WinBg), LinearGradientMode.Vertical))
+                                g.FillRectangle(lg, tr);
+                        }
+                        if (bodySc < maxSc)
+                        {
+                            int bh = Math.Min(GroupCapFade, bodyVp.Height);
+                            var br = new Rectangle(0, bodyVp.Bottom - bh, ClientSize.Width, bh);
+                            using (var lg = new LinearGradientBrush(new Rectangle(br.X, br.Y - 1, br.Width, br.Height + 2), Color.FromArgb(0, Theme.WinBg), Theme.WinBg, LinearGradientMode.Vertical))
+                                g.FillRectangle(lg, br);
+                        }
+                        g.SmoothingMode = oldSm3;
+                        if (prevClip.IsEmpty) g.ResetClip(); else g.SetClip(prevClip);
+                        paintClip = prevClip;
+                    }
                 }
                 else if (DshMode && !b.User && b.Kind == 2)
                 {
                     if (b.Steps != null && b.Steps.Count > 0)
                     {
-                        // 竖向连接线：把每一步串成一条行动轨迹
-                        using (var lb = new SolidBrush(Theme.ThinkBodyLine))
-                            g.FillRectangle(lb, b.X + 2, by + 8, 1, Math.Max(4, b.Steps.Count * 24 - 16));
+                        var rows = b.StepRows;
+                        // Halcyon 行动轨迹：步骤行之间用细竖线串联（展开卡绘制在后，自然盖住穿卡部分）
+                        using (var tbLine = new SolidBrush(Theme.ThinkBodyLine))
+                        {
+                            for (int i = 0; i < b.Steps.Count - 1; i++)
+                            {
+                                var r0 = (rows != null && i < rows.Count) ? rows[i] : null;
+                                var r1 = (rows != null && i + 1 < rows.Count) ? rows[i + 1] : null;
+                                int y0 = by + (r0 != null ? r0.RowY : i * 24) + 21;
+                                int y1 = by + (r1 != null ? r1.RowY : (i + 1) * 24) + 3;
+                                if (y1 > y0) g.FillRectangle(tbLine, b.X + 7, y0, 1, y1 - y0);
+                            }
+                        }
                         for (int i = 0; i < b.Steps.Count; i++)
                         {
                             var st = b.Steps[i];
-                            int ry = by + i * 24;
-                            using (var db = new SolidBrush(st.Ok ? Theme.Ok : Theme.Danger))
-                                g.FillEllipse(db, b.X, ry + 9, 5, 5);
-                            string nm = string.IsNullOrEmpty(st.Label) ? (st.Name ?? "") : st.Label;
-                            var nsz = TextRenderer.MeasureText(nm, thinkFont, new Size(10000, 100), TextFormatFlags.NoPadding);
-                            int nx = b.X + 14;
-                            TextRenderer.DrawText(g, nm, thinkFont, new Rectangle(nx, ry, Math.Min(nsz.Width, 180), 24),
-                                Theme.StepText, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-                            int used = Math.Min(nsz.Width, 180);
-                            string el = FmtElapsed(st.Ms);
-                            int ew = 0;
-                            if (el.Length > 0)
+                            var rl = (rows != null && i < rows.Count) ? rows[i] : null;
+                            int ry = by + (rl != null ? rl.RowY : i * 24);
+                            int fullRowH = (rl != null && rl.Open) ? (rl.RowH + rl.DetailH + 8) : 24;
+                            if (clip != null)
                             {
-                                var esz = TextRenderer.MeasureText(el, thinkLabelFont, new Size(10000, 100), TextFormatFlags.NoPadding);
-                                ew = esz.Width;
-                                TextRenderer.DrawText(g, el, thinkLabelFont, new Rectangle(b.X + b.W - ew, ry, ew, 24), Theme.TextTer,
+                                int clipTopScreen = clip.Y + sy;
+                                if (ry + fullRowH <= clipTopScreen || ry >= clipTopScreen + clip.H) continue;
+                            }
+                            else if (ry + fullRowH < -20 || ry > ClientSize.Height + 20) continue;
+                            bool running = st.Status == "running";
+                            bool stopped = st.Status == "cancelled";
+                            bool failed = st.Status == "fail" || (!running && !stopped && !st.Ok);
+                            bool hov = rl != null && thinkHoverKey == rl.Key;
+                            bool open = rl != null && rl.Open;
+                            bool expandable = rl == null || rl.Expandable;
+                            string cat = string.IsNullOrEmpty(st.Category) ? InferCategory(st.Name) : st.Category;
+                            if (hov)
+                            {
+                                var hr = new Rectangle(b.X - 6, ry, b.W + 12, 24);
+                                using (var hp = Ui.RoundRect(hr, 6))
+                                using (var hb = new SolidBrush(Theme.SideHover)) g.FillPath(hb, hp);
+                            }
+                            // 左侧：类别图标；悬停或展开时换成箭头（不可展开的行保持图标）
+                            if (expandable && (hov || open))
+                            {
+                                DrawChevron(g, b.X + 8, ry + 11, open, (hov || open) ? Theme.TextSec : Theme.TextTer, 1.3f);
+                            }
+                            else
+                            {
+                                DrawActivityIcon(g, cat, new Rectangle(b.X, ry + 4, 16, 16), running ? Theme.Accent : (failed ? Theme.Danger : Theme.TextTer));
+                            }
+                            // 右侧小耗时（Halcyon 原版步骤耗时，非运行中且有时长时显示；预留宽度避免与摘要重叠）
+                            string elText = (!running && st.Ms > 0) ? FmtElapsed(st.Ms) : "";
+                            int elW = 0;
+                            if (elText.Length > 0)
+                            {
+                                elW = TextRenderer.MeasureText(elText, thinkLabelFont, new Size(10000, 100), TextFormatFlags.NoPadding).Width + 2;
+                                TDraw(g, elText, thinkLabelFont, new Rectangle(b.X + b.W - elW - 2, ry, elW + 2, 24), Theme.TextTer,
                                     TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                             }
+                            string nm = string.IsNullOrEmpty(st.Label) ? (st.Name ?? "") : st.Label;
+                            var nsz = TextRenderer.MeasureText(nm, thinkFont, new Size(10000, 100), TextFormatFlags.NoPadding);
+                            int nx = b.X + 22;
+                            int maxTitle = 170;
+                            int used = Math.Min(nsz.Width, maxTitle);
+                            TDraw(g, nm, thinkFont, new Rectangle(nx, ry, used, 24),
+                                Theme.StepText, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                            // 退出码徽标（DSH terminalExitLabel）：只在命令失败（非 0 退出码/异常终止）时出现；正常退出码 0 不显示徽标
+                            string exitText = null;
+                            if (cat == "commands" && !running && !stopped)
+                            {
+                                int code;
+                                if (TryExitCode(st.Output, out code) && code != 0) exitText = "退出码 " + code;
+                                else if (failed && !TryExitCode(st.Output, out code)) exitText = "未正常退出";
+                            }
+                            int badgeW = 0;
+                            int bszW = 0;
+                            if (exitText != null)
+                            {
+                                var bsz = TextRenderer.MeasureText(exitText, thinkLabelFont, new Size(10000, 100), TextFormatFlags.NoPadding);
+                                bszW = bsz.Width;
+                                badgeW = bszW + 22;
+                            }
                             string detail = st.Detail ?? "";
+                            if (detail == nm) detail = "";
+                            bool noArgsHint = false;
+                            if (detail.Length == 0 && failed && exitText == null) detail = FirstLine(st.Output ?? "");
+                            // 主干把含临时工具（如「读取任务输出」inspect_execution）的回合标为 transient 后，
+                            // 后续工具的参数与结果都不落盘（tool_start 里 arguments 只剩「临时参数不保存」），
+                            // 这些行只剩「运行命令 + 耗时」，看起来像挤成一堆的空行——给一句灰字说明它们为什么没有摘要
+                            if (detail.Length == 0 && !running && !failed && string.IsNullOrEmpty(st.Args) && string.IsNullOrEmpty(st.Output))
+                            {
+                                detail = "参数未保存";
+                                noArgsHint = true;
+                            }
+                            bool showSep = detail.Length > 0;
+                            int dx = nx + used;
+                            if (showSep)
+                            {
+                                // 2x2 分隔点（DSH .sep，左右各 8px 间距）
+                                using (var sb2 = new SolidBrush(Theme.TextTer)) g.FillEllipse(sb2, dx + 8, ry + 11, 2, 2);
+                                dx += 18;
+                            }
                             if (detail.Length > 0)
                             {
-                                int dx = nx + used + 10;
-                                int dw = b.X + b.W - ew - 10 - dx;
-                                if (dw > 24)
-                                    TextRenderer.DrawText(g, detail, thinkLabelFont, new Rectangle(dx, ry, dw, 24), Theme.ThinkText,
-                                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                                int availW = b.X + b.W - elW - (elW > 0 ? 8 : 0) - (exitText != null ? badgeW + 8 : 0) - dx;
+                                int dw = Math.Max(20, availW);
+                                if (availW > 24)
+                                {
+                                    Color dc = noArgsHint ? Theme.TextTer : (failed && exitText == null ? Theme.Danger : (stopped ? Theme.TextTer : (running ? Theme.TextSec : Theme.ThinkText)));
+                                    TDrawShimmer(g, detail, thinkLabelFont, new Rectangle(dx, ry, dw, 24), dc, ShimmerHi(), TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis, running);
+                                }
+                                // 徽标紧跟摘要文本之后（DSH .badge margin-left: 8px），不再右对齐到整行末尾
+                                var msz = TextRenderer.MeasureText(detail, thinkLabelFont, new Size(Math.Max(20, availW), 24), TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                                dx += msz.Width;
+                            }
+                            if (exitText != null)
+                            {
+                                int bx = detail.Length > 0 ? dx + 8 : dx;
+                                var br = new Rectangle(bx, ry + 3, badgeW, 18);
+                                using (var bp = Ui.RoundRect(br, 9))
+                                using (var bb2 = new SolidBrush(Theme.PillBg)) g.FillPath(bb2, bp);
+                                using (var bp = Ui.RoundRect(br, 9))
+                                using (var bpen = new Pen(Theme.PillBorder, 1f)) g.DrawPath(bpen, bp);
+                                using (var db2 = new SolidBrush(Theme.Danger)) g.FillEllipse(db2, bx + 8, ry + 10, 4, 4);
+                                TDraw(g, exitText, thinkLabelFont, new Rectangle(bx + 15, ry + 3, bszW + 2, 18), Theme.TextSec,
+                                    TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                            }
+                            if (rl != null && rl.Open)
+                            {
+                                if (rl.AnimH == 0)
+                                {
+                                    // 行级动画刚起步/收尾，详情卡还没露出来
+                                }
+                                else if (rl.AnimH >= 0 && rl.AnimH < rl.DetailH)
+                                {
+                                    var cc = new Rectangle(0, by + rl.DetailY, ClientSize.Width, Math.Max(1, rl.AnimH));
+                                    if (!baseClip.IsEmpty) cc = Rectangle.Intersect(cc, baseClip);
+                                    if (cc.Width > 0 && cc.Height > 0)
+                                    {
+                                        g.SetClip(cc);
+                                        paintClip = cc;
+                                        DrawStepDetailCard(g, b, rl, by, failed);
+                                        if (rl.AnimAlpha < 1f)
+                                        {
+                                            int va = (int)(255 * (1f - Math.Max(0f, Math.Min(1f, rl.AnimAlpha))));
+                                            if (va > 0)
+                                            {
+                                                using (var veil = new SolidBrush(Color.FromArgb(va, Theme.WinBg)))
+                                                    g.FillRectangle(veil, new Rectangle(b.X - 2, by + rl.DetailY, b.W + 4, Math.Min(rl.AnimH, rl.DetailH)));
+                                            }
+                                        }
+                                        if (baseClip.IsEmpty) { g.ResetClip(); paintClip = Rectangle.Empty; }
+                                        else { g.SetClip(baseClip); paintClip = baseClip; }
+                                    }
+                                }
+                                else DrawStepDetailCard(g, b, rl, by, failed);
                             }
                         }
                     }
+                }
+                else if (DshMode && !b.User && b.Kind == 10)
+                {
+                    // 运行中状态行（对齐 DSH RunningStatus）：鲸鱼尾 + 「等待响应中 / 深度求索中，用时 N 秒 ···」
+                    string head = string.IsNullOrEmpty(b.StatusHead) ? "深度求索中" : b.StatusHead;
+                    string label;
+                    if (b.StartMs > 0)
+                    {
+                        long elapsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - b.StartMs;
+                        label = head + "，用时 " + FmtRunDuration(Math.Max(1000, elapsed)) + " ···";
+                    }
+                    else label = head;
+                    // DSH .runningDivider：上一项不是用户/插话输入时，状态行上方有细分隔线
+                    using (var divb = new SolidBrush(Theme.ThinkBodyLine)) g.FillRectangle(divb, b.X, by + 2, Math.Max(10, b.W), 1);
+                    DrawWhaleTail(g, new Rectangle(b.X, by + 4, 16, 16), Theme.Accent);
+                    Color deepHi = Theme.IsLight ? Color.FromArgb(20, 50, 190) : Color.FromArgb(180, 220, 255);
+                    TDrawShimmer(g, label, thinkLabelFont, new Rectangle(b.X + 22, by, b.W - 22, 24), Theme.Accent, deepHi,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis, true);
                 }
                 else if (DshMode && !b.User)
                 {
                     if (b.ShowLabel || b.Kind == 0)
                     {
                         string pname = string.IsNullOrEmpty(b.PersonaName) ? ActivePersonaName : b.PersonaName;
-                        if (pname.Length == 0) pname = "助手";
+                        if (pname.Length == 0) pname = "伴侣";
                         int nw = TextRenderer.MeasureText(g, pname, labelFont, new Size(10000, 100), TextFormatFlags.NoPadding).Width;
                         // 标签行高 20：名字、圆点、时间、复制按钮都按这一行竖向居中，保证互相对齐
                         TextRenderer.DrawText(g, pname, labelFont, new Rectangle(b.X, by, nw + 2, 20), Theme.TextSec,
@@ -5587,6 +7705,7 @@ namespace HalcyonDesktop
                     }
                     if (b.Kind == 4) DrawTable(g, b, by);
                     else DrawSelectable(g, b, by, b.Font ?? msgFont, Theme.MsgText);
+                    DrawLiveTextTail(g, b, by);
                 }
                 else
                 {
@@ -5632,6 +7751,31 @@ namespace HalcyonDesktop
                         g.DrawPath(pen, path);
                     if (b.Images != null && b.Images.Count > 0) DrawBlockImages(g, b, by);
                     DrawSelectable(g, b, by, msgFont, b.User ? Theme.UserText : Theme.MsgText);
+                }
+                if (blockClipped)
+                {
+                    // 行级动画透明度：用背景色覆盖近似淡入/淡出
+                    if (b.AnimAlpha < 1f)
+                    {
+                        int vh = Math.Max(1, Math.Min(b.H, b.ClipH));
+                        int va = (int)(255 * (1f - Math.Max(0f, Math.Min(1f, b.AnimAlpha))));
+                        if (va > 0)
+                        {
+                            using (var veil = new SolidBrush(Color.FromArgb(va, Theme.WinBg)))
+                                g.FillRectangle(veil, new Rectangle(b.X - 8, by, b.W + 16, vh));
+                        }
+                    }
+                    if (baseClip.IsEmpty) { g.ResetClip(); paintClip = Rectangle.Empty; }
+                    else { g.SetClip(baseClip); paintClip = baseClip; }
+                }
+                else if (b.AnimAlpha < 1f)
+                {
+                    int va = (int)(255 * (1f - Math.Max(0f, Math.Min(1f, b.AnimAlpha))));
+                    if (va > 0)
+                    {
+                        using (var veil = new SolidBrush(Color.FromArgb(va, Theme.WinBg)))
+                            g.FillRectangle(veil, new Rectangle(b.X - 8, by, b.W + 16, Math.Max(1, b.H)));
+                    }
                 }
                 if (searchHits.Count > 0 && IsSearchableBlock(b))
                 {
@@ -5707,7 +7851,454 @@ namespace HalcyonDesktop
                     }
                 }
             }
+            if (curClip >= 0) { g.ResetClip(); paintClip = Rectangle.Empty; }
+            // 限高组上下 24px 渐隐（DSH fadeTop / fadeBottom）
+            if (DshMode && groupClips.Count > 0)
+            {
+                for (int ci = 0; ci < groupClips.Count; ci++)
+                {
+                    var c = groupClips[ci];
+                    int cy = c.Y + sy;
+                    if (cy > ClientSize.Height + 4 || cy + c.H < -4) continue;
+                    int maxScroll = Math.Max(0, c.ContentH - c.H);
+                    if (maxScroll <= 0) continue;
+                    int effTop = cy;
+                    if (c.Scroll > 0)
+                    {
+                        // 顶部渐隐沿用尾部同一套 24px 线性渐变，透明端对齐第一条完整行行底；
+                        // 顶边到该行行首之间先用背景色盖住被裁断的半行，让第一行整行从暗到亮淡入。
+                        // 注意：这里必须关掉抗锯齿再画实色/渐变矩形，否则整数矩形边缘会各吃半像素，
+                        // 顶边那半行会被漏出 1px 残影（看起来像顶部一条横线截断）。
+                        int lineTop, lineBottom;
+                        int gradTop = effTop, gradBot = effTop + GroupCapFade;
+                        bool hasLine = GroupTopLineBounds(ci, c, sy, out lineTop, out lineBottom);
+                        if (hasLine)
+                        {
+                            gradTop = Math.Max(effTop, lineBottom - GroupCapFade);
+                            gradBot = lineBottom;
+                        }
+                        var oldSm = g.SmoothingMode;
+                        g.SmoothingMode = SmoothingMode.None;
+                        if (hasLine)
+                        {
+                            int coverBot = Math.Max(effTop, Math.Min(lineTop, gradBot));
+                            if (coverBot > effTop)
+                            {
+                                using (var sb = new SolidBrush(Theme.WinBg))
+                                    g.FillRectangle(sb, new Rectangle(0, effTop, ClientSize.Width, coverBot - effTop));
+                            }
+                        }
+                        var r = new Rectangle(0, gradTop, ClientSize.Width, Math.Max(1, gradBot - gradTop));
+                        using (var lg = new LinearGradientBrush(new Rectangle(r.X, r.Y - 1, r.Width, r.Height + 2), Theme.WinBg, Color.FromArgb(0, Theme.WinBg), LinearGradientMode.Vertical))
+                            g.FillRectangle(lg, r);
+                        g.SmoothingMode = oldSm;
+                    }
+                    if (c.Scroll < maxScroll)
+                    {
+                        var r = new Rectangle(0, cy + c.H - GroupCapFade, ClientSize.Width, GroupCapFade);
+                        using (var lg = new LinearGradientBrush(new Rectangle(r.X, r.Y - 1, r.Width, r.Height + 2), Color.FromArgb(0, Theme.WinBg), Theme.WinBg, LinearGradientMode.Vertical))
+                            g.FillRectangle(lg, r);
+                    }
+                }
+            }
+            // 流式聚焦增强：运行中限高窗口右侧 3px 进度线（随组内滚动与内容增长平滑变化，不挤占外层滚动条）
+            if (DshMode && groupClips.Count > 0)
+            {
+                int px = ColLeft() + ColWidth() - 2;
+                for (int ci = 0; ci < groupClips.Count; ci++)
+                {
+                    var c = groupClips[ci];
+                    if (!c.Live || c.ContentH <= c.H) continue;
+                    int cy2 = c.Y + sy;
+                    if (cy2 > ClientSize.Height + 4 || cy2 + c.H < -4) continue;
+                    int maxScroll2 = Math.Max(0, c.ContentH - c.H);
+                    int trackY = cy2 + 6, trackH = Math.Max(8, c.H - 12);
+                    int barH = (int)((long)trackH * c.H / c.ContentH);
+                    if (barH < 14) barH = 14;
+                    if (barH > trackH) barH = trackH;
+                    int barY = trackY + (maxScroll2 <= 0 ? 0 : (int)((long)(trackH - barH) * c.Scroll / maxScroll2));
+                    using (var pb = new SolidBrush(Color.FromArgb(Theme.IsLight ? 90 : 120, Theme.Accent)))
+                    using (var pp = Ui.RoundRect(new Rectangle(px, barY, 3, barH), 2))
+                        g.FillPath(pb, pp);
+                }
+            }
             DrawScroll(g);
+        }
+
+        // ===== DSH 对齐：活动类别图标（Segoe MDL2 Assets）、鲸鱼尾、退出码解析 =====
+        // TextRenderer.DrawText 走 GDI，会忽略 Graphics.SetClip；限高组内滚动时用 GDI 裁剪区兜住
+        [DllImport("gdi32.dll")] private static extern IntPtr CreateRectRgn(int l, int t, int r, int b);
+        [DllImport("gdi32.dll")] private static extern IntPtr CreatePolygonRgn(Point[] lppt, int cPoints, int fnPolyFillMode);
+        [DllImport("gdi32.dll")] private static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
+        [DllImport("gdi32.dll")] private static extern int SelectClipRgn(IntPtr hdc, IntPtr hrgn);
+        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr h);
+        private Rectangle paintClip = Rectangle.Empty;
+        private readonly Dictionary<string, int> stepIoScroll = new Dictionary<string, int>();
+
+        private class ClippedDc : IDeviceContext
+        {
+            private readonly Graphics g;
+            private readonly Rectangle rect;
+            private readonly Point[] poly;
+            private readonly Rectangle bound;
+            private readonly bool usePoly;
+            private IntPtr hdc;
+            private IntPtr rgn;
+            public ClippedDc(Graphics g, Rectangle clip) { this.g = g; rect = clip; bound = Rectangle.Empty; usePoly = false; }
+            public ClippedDc(Graphics g, Point[] polygon, Rectangle boundRect) { this.g = g; poly = polygon; bound = boundRect; usePoly = true; }
+            public IntPtr GetHdc()
+            {
+                if (hdc != IntPtr.Zero) return hdc;
+                hdc = g.GetHdc();
+                if (usePoly)
+                {
+                    IntPtr p1 = CreatePolygonRgn(poly, poly.Length, 2 /*ALTERNATE*/);
+                    IntPtr r1 = CreateRectRgn(bound.Left, bound.Top, bound.Right, bound.Bottom);
+                    rgn = CreateRectRgn(0, 0, 0, 0);
+                    CombineRgn(rgn, p1, r1, 1 /*RGN_AND*/);
+                    DeleteObject(p1);
+                    DeleteObject(r1);
+                }
+                else rgn = CreateRectRgn(rect.Left, rect.Top, rect.Right, rect.Bottom);
+                SelectClipRgn(hdc, rgn);
+                return hdc;
+            }
+            public void ReleaseHdc() { ReleaseHdc(IntPtr.Zero); }
+            public void ReleaseHdc(IntPtr ignored)
+            {
+                // 关键：先把 HDC 上的裁剪 Region 清空（NULL），再 ReleaseHdc 与 DeleteObject。
+                // 否则被删除句柄的 Region 仍残留在 DC 上，会导致后续未包装裁剪的 GDI 文本全部被裁掉。
+                if (hdc != IntPtr.Zero) { SelectClipRgn(hdc, IntPtr.Zero); g.ReleaseHdc(hdc); hdc = IntPtr.Zero; }
+                if (rgn != IntPtr.Zero) { DeleteObject(rgn); rgn = IntPtr.Zero; }
+            }
+            public void Dispose() { ReleaseHdc(); }
+        }
+
+        // 折叠箭头（对齐 DSH：收起向下、展开向上）
+        private static void DrawChevron(Graphics g, float cx, float cy, bool open, Color c, float width)
+        {
+            using (var pen = new Pen(c, width))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+                if (open)
+                    g.DrawLines(pen, new PointF[] { new PointF(cx - 3.5f, cy + 2f), new PointF(cx, cy - 2f), new PointF(cx + 3.5f, cy + 2f) });
+                else
+                    g.DrawLines(pen, new PointF[] { new PointF(cx - 3.5f, cy - 1.5f), new PointF(cx, cy + 2.5f), new PointF(cx + 3.5f, cy - 1.5f) });
+            }
+        }
+
+        private void TDraw(Graphics g, string s, Font f, Rectangle r, Color c, TextFormatFlags fl)
+        {
+            if (paintClip.IsEmpty) { TextRenderer.DrawText(g, s, f, r, c, fl); return; }
+            using (var dc = new ClippedDc(g, paintClip)) TextRenderer.DrawText(dc, s, f, r, c, fl);
+        }
+
+        private void TDrawP(Graphics g, string s, Font f, Point p, Color c, TextFormatFlags fl)
+        {
+            if (paintClip.IsEmpty) { TextRenderer.DrawText(g, s, f, p, c, fl); return; }
+            using (var dc = new ClippedDc(g, paintClip)) TextRenderer.DrawText(dc, s, f, p, c, fl);
+        }
+
+        // 在指定窗口矩形内绘制单行文本（同时叠加组限高裁剪区），用于 IO 卡分段的独立视口滚动
+        private void TDrawClipped(Graphics g, string s, Font f, Point p, Color c, Rectangle clipRect)
+        {
+            Rectangle vis = paintClip.IsEmpty ? clipRect : Rectangle.Intersect(clipRect, paintClip);
+            if (vis.Width <= 0 || vis.Height <= 0) return;
+            using (var dc = new ClippedDc(g, vis)) TextRenderer.DrawText(dc, s, f, p, c, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+        }
+
+        private static Color ShimmerHi() { return Theme.IsLight ? Color.FromArgb(32, 38, 54) : Color.FromArgb(236, 242, 255); }
+
+        // DSH TextShimmer：基础色全文 + 斜向高亮带内同坐标重绘（30fps，由 AnyLive 动画定时器驱动）
+        private void TDrawShimmer(Graphics g, string s, Font f, Rectangle r, Color baseColor, Color hiColor, TextFormatFlags fl, bool active)
+        {
+            TDraw(g, s, f, r, baseColor, fl);
+            if (!active || string.IsNullOrEmpty(s) || r.Width <= 4 || r.Height <= 2) return;
+            long now = NowMs();
+            double t = (now % 1700L) / 1700.0;
+            float bw = Math.Min(80f, Math.Max(32f, r.Width * 0.28f));
+            float cx = (float)(r.Left - 40 + t * (r.Width + 80));
+            float skew = 8f;
+            Point[] poly = new Point[]
+            {
+                new Point((int)(cx - bw * 0.5f + skew), r.Top - 4),
+                new Point((int)(cx + bw * 0.5f + skew), r.Top - 4),
+                new Point((int)(cx + bw * 0.5f - skew), r.Bottom + 4),
+                new Point((int)(cx - bw * 0.5f - skew), r.Bottom + 4)
+            };
+            Rectangle vis = paintClip.IsEmpty ? r : Rectangle.Intersect(r, paintClip);
+            if (vis.Width <= 0 || vis.Height <= 0) return;
+            using (var dc = new ClippedDc(g, poly, vis)) TextRenderer.DrawText(dc, s, f, r, hiColor, fl);
+        }
+
+        private int GetStepIoScroll(string key)
+        {
+            int v;
+            return stepIoScroll.TryGetValue(key, out v) ? v : 0;
+        }
+
+        private void DrawLinesClipped(Graphics g, string text, List<TextLine> lines, Font font, Color color, int x, int yOffset, Rectangle viewRect, int lineH, bool diffTint)
+        {
+            if (lines == null || string.IsNullOrEmpty(text)) return;
+            if (lineH <= 0) lineH = thinkLineH;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var ln = lines[i];
+                int ly = viewRect.Y + yOffset + ln.Y;
+                if (ln.DispLen <= 0) continue;
+                if (ly + lineH < viewRect.Y || ly > viewRect.Bottom) continue;
+                if (ln.Start < 0 || ln.Start + ln.DispLen > text.Length) continue;
+                string s = text.Substring(ln.Start, ln.DispLen);
+                Color c = color;
+                if (diffTint)
+                {
+                    bool add = s.StartsWith("+") && !s.StartsWith("+++");
+                    bool del = s.StartsWith("-") && !s.StartsWith("---");
+                    if (add || del)
+                    {
+                        Color baseC = add ? Theme.Ok : Theme.Danger;
+                        var rr = Rectangle.Intersect(new Rectangle(viewRect.X - 2, ly - 1, viewRect.Width + 4, lineH), viewRect);
+                        if (paintClip.Width > 0) rr = Rectangle.Intersect(rr, paintClip);
+                        if (rr.Width > 0 && rr.Height > 0)
+                            using (var wb = new SolidBrush(Color.FromArgb(Theme.IsLight ? 24 : 36, baseC))) g.FillRectangle(wb, rr);
+                        if (add) c = Theme.IsLight ? Color.FromArgb(22, 120, 72) : Color.FromArgb(130, 220, 160);
+                        else c = Theme.Danger;
+                    }
+                }
+                TDrawClipped(g, s, font, new Point(x + ln.X, ly), c, viewRect);
+            }
+        }
+
+        // 展开的工具详情卡（DSH ToolRow 展开体）：命令为终端卡，其余为左右两栏 ioCard
+        private void DrawStepDetailCard(Graphics g, Block b, StepRowLayout rl, int by, bool failed)
+        {
+            var dr = new Rectangle(b.X - 2, by + rl.DetailY, b.W + 4, rl.DetailH);
+            using (var dp = Ui.RoundRect(dr, 8))
+            using (var dbg = new SolidBrush(Theme.InputDeep)) g.FillPath(dbg, dp);
+            using (var dp = Ui.RoundRect(dr, 8))
+            using (var dpen = new Pen(Theme.ThinkBodyLine, 1f)) g.DrawPath(dpen, dp);
+
+            int lineH = rl.LineH > 0 ? rl.LineH : thinkLineH;
+            if (rl.TermCard)
+            {
+                // 终端卡：$ 提示符（Accent 色）+ 等宽命令 + 细分隔线 + 等宽输出，各自独立滚动
+                int cmdSecH = rl.TermContentH > 0 ? rl.TermOutTop - 9 : rl.DetailH;
+                var inView = new Rectangle(dr.X + 14, dr.Y + 8, dr.Width - 28, Math.Max(1, cmdSecH - 16));
+                int cmdScroll = Math.Min(GetStepIoScroll(rl.Key + "|tcmd"), Math.Max(0, (rl.TermLines.Count * lineH) - inView.Height));
+                TDrawClipped(g, "$", codeFont, new Point(inView.X, inView.Y - cmdScroll), Theme.Accent, inView);
+                DrawLinesClipped(g, rl.TermCmd ?? "", rl.TermLines, codeFont, Theme.StepText, inView.X + rl.PromptW, -cmdScroll, inView, lineH, false);
+                if (rl.TermContentH > 0)
+                {
+                    int divY = dr.Y + cmdSecH;
+                    using (var lb = new SolidBrush(Theme.ThinkBodyLine)) g.FillRectangle(lb, dr.X, divY, dr.Width, 1);
+                    var outView = new Rectangle(dr.X + 14, dr.Y + rl.TermOutTop, dr.Width - 28, rl.TermViewH);
+                    int sc = Math.Min(GetStepIoScroll(rl.Key + "|tout"), Math.Max(0, rl.TermContentH - outView.Height));
+                    DrawLinesClipped(g, rl.OutText ?? "", rl.OutLines, codeFont, failed ? Theme.Danger : Theme.TextSec, outView.X, -sc, outView, lineH, true);
+                }
+                return;
+            }
+
+            // 通用 IO 卡（DSH .ioCard 双栏结构 + Halcyon Accent 标签与等宽内容）
+            int textX = dr.X + 16 + rl.LabelW + 14;
+            if (rl.HasIn)
+            {
+                var view = new Rectangle(textX, dr.Y + rl.InViewTop, Math.Max(20, dr.Right - 16 - textX), rl.InViewH);
+                TDraw(g, "输入", thinkLabelFont, new Rectangle(dr.X + 16, view.Y, rl.LabelW + 6, view.Height), Theme.Accent, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                int sc = Math.Min(GetStepIoScroll(rl.Key + "|in"), Math.Max(0, rl.InContentH - view.Height));
+                DrawLinesClipped(g, rl.InText, rl.InLines, codeFont, Theme.TextSec, view.X, -sc, view, lineH, true);
+            }
+            if (rl.HasDivider)
+            {
+                using (var lb = new SolidBrush(Theme.ThinkBodyLine)) g.FillRectangle(lb, dr.X, dr.Y + rl.OutSecTop - 1, dr.Width, 1);
+            }
+            if (rl.HasOut)
+            {
+                var view = new Rectangle(textX, dr.Y + rl.OutViewTop, Math.Max(20, dr.Right - 16 - textX), rl.OutViewH);
+                TDraw(g, "输出", thinkLabelFont, new Rectangle(dr.X + 16, view.Y, rl.LabelW + 6, view.Height), Theme.Accent, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                int sc = Math.Min(GetStepIoScroll(rl.Key + "|out"), Math.Max(0, rl.OutContentH - view.Height));
+                DrawLinesClipped(g, rl.OutText, rl.OutLines, codeFont, failed ? Theme.Danger : Theme.TextSec, view.X, -sc, view, lineH, true);
+            }
+        }
+
+        // Halcyon 风格矢量线性图标（GDI+ 圆头描边，16x16 画布，替代小尺寸发虚的字体图标）
+        private void DrawActivityIcon(Graphics g, string kind, Rectangle box, Color col)
+        {
+            if (box.Width <= 2 || box.Height <= 2) return;
+            var st = g.Save();
+            try
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TranslateTransform(box.X, box.Y);
+                g.ScaleTransform(box.Width / 16f, box.Height / 16f);
+                using (var pen = new Pen(col, 1.3f))
+                {
+                    pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+                    switch (kind)
+                    {
+                        case "thinking":
+                            g.DrawEllipse(pen, 3.8f, 2f, 8.4f, 8.4f);
+                            g.DrawLine(pen, 6f, 10.2f, 6f, 12.3f);
+                            g.DrawLine(pen, 10f, 10.2f, 10f, 12.3f);
+                            g.DrawLine(pen, 5.6f, 13.4f, 10.4f, 13.4f);
+                            break;
+                        case "read":
+                            g.DrawRectangle(pen, 3.5f, 2f, 9f, 12f);
+                            g.DrawLine(pen, 6f, 5.5f, 10f, 5.5f);
+                            g.DrawLine(pen, 6f, 8f, 10f, 8f);
+                            g.DrawLine(pen, 6f, 10.5f, 8.5f, 10.5f);
+                            break;
+                        case "readImage":
+                            g.DrawRectangle(pen, 2.5f, 3f, 11f, 10f);
+                            g.DrawEllipse(pen, 4.6f, 5.2f, 1.8f, 1.8f);
+                            g.DrawLines(pen, new PointF[] { new PointF(3.5f, 12f), new PointF(7f, 8.5f), new PointF(9.8f, 11.3f), new PointF(11.5f, 9.6f), new PointF(13f, 11f) });
+                            break;
+                        case "search":
+                            g.DrawEllipse(pen, 2.5f, 2.5f, 8.5f, 8.5f);
+                            g.DrawLine(pen, 9.6f, 9.6f, 13.5f, 13.5f);
+                            break;
+                        case "write":
+                        case "edit":
+                            g.DrawPolygon(pen, new PointF[] { new PointF(2.8f, 10.4f), new PointF(10.8f, 2.4f), new PointF(13.6f, 5.2f), new PointF(5.6f, 13.2f), new PointF(2.8f, 13.2f) });
+                            g.DrawLine(pen, 9.2f, 4f, 11.8f, 6.6f);
+                            break;
+                        case "commands":
+                            g.DrawRectangle(pen, 2f, 3f, 12f, 10f);
+                            g.DrawLines(pen, new PointF[] { new PointF(4.5f, 6.3f), new PointF(6.7f, 8.5f), new PointF(4.5f, 10.7f) });
+                            g.DrawLine(pen, 8f, 10.7f, 11.5f, 10.7f);
+                            break;
+                        case "code":
+                            g.DrawLines(pen, new PointF[] { new PointF(5.5f, 4.5f), new PointF(2.5f, 8f), new PointF(5.5f, 11.5f) });
+                            g.DrawLines(pen, new PointF[] { new PointF(10.5f, 4.5f), new PointF(13.5f, 8f), new PointF(10.5f, 11.5f) });
+                            g.DrawLine(pen, 9f, 3.5f, 7f, 12.5f);
+                            break;
+                        case "webFetch":
+                            g.TranslateTransform(8f, 8f);
+                            g.RotateTransform(-45f);
+                            g.DrawEllipse(pen, -5f, -2.8f, 7f, 5.6f);
+                            g.DrawEllipse(pen, -2f, -2.8f, 7f, 5.6f);
+                            break;
+                        case "webSearch":
+                            g.DrawEllipse(pen, 2.5f, 2.5f, 11f, 11f);
+                            g.DrawEllipse(pen, 5.6f, 2.5f, 4.8f, 11f);
+                            g.DrawLine(pen, 2.5f, 8f, 13.5f, 8f);
+                            break;
+                        case "subagents":
+                            g.DrawEllipse(pen, 3.5f, 2.5f, 4.5f, 4.5f);
+                            g.DrawArc(pen, 1.5f, 8f, 8.5f, 6f, 180f, 180f);
+                            g.DrawEllipse(pen, 10f, 3.5f, 3.5f, 3.5f);
+                            g.DrawLine(pen, 10.5f, 10f, 13.5f, 10f);
+                            break;
+                        case "plan":
+                            for (int i = 0; i < 3; i++)
+                            {
+                                float yy = 4f + i * 4f;
+                                g.DrawLines(pen, new PointF[] { new PointF(2.2f, yy), new PointF(3.3f, yy + 1.1f), new PointF(5.2f, yy - 1f) });
+                                g.DrawLine(pen, 7f, yy, 13.5f, yy);
+                            }
+                            break;
+                        case "questions":
+                            g.DrawRectangle(pen, 2.5f, 2.5f, 11f, 9f);
+                            g.DrawLines(pen, new PointF[] { new PointF(5f, 11.5f), new PointF(4.5f, 14f), new PointF(8f, 11.5f) });
+                            using (var bb = new SolidBrush(col))
+                            {
+                                g.FillEllipse(bb, 5f, 6.2f, 1.6f, 1.6f);
+                                g.FillEllipse(bb, 7.4f, 6.2f, 1.6f, 1.6f);
+                                g.FillEllipse(bb, 9.8f, 6.2f, 1.6f, 1.6f);
+                            }
+                            break;
+                        default:
+                        {
+                            float[] ys = { 4.5f, 8f, 11.5f };
+                            float[] kx = { 5.5f, 10.5f, 7f };
+                            for (int i = 0; i < 3; i++)
+                            {
+                                g.DrawLine(pen, 2.5f, ys[i], kx[i] - 2.2f, ys[i]);
+                                g.DrawLine(pen, kx[i] + 2.2f, ys[i], 13.5f, ys[i]);
+                                g.DrawEllipse(pen, kx[i] - 2f, ys[i] - 2f, 4f, 4f);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                g.Restore(st);
+            }
+        }
+
+        // 运行中状态行的鲸鱼尾（DSH RunningWhaleTail 的 16x16 描边路径）
+        private static string WhalePathD = "M8.844 13.742C8.967 12.328 8.45 10.4 8.45 9.65C8.45 8.94 8.88 8.43 9.6 8.43C11.285 8.43 12.106 8.281 12.685 8.104C13.71 7.791 14.585 6.768 15.055 5.945C15.137 5.803 14.99 5.641 14.829 5.671C13.829 5.86 12.828 5.376 11.827 4.978C10.659 4.514 9.491 4.707 8.935 4.876C8.805 4.915 8.658 4.819 8.636 4.686C8.468 3.643 7.405 2.615 5.498 2.238C4.54 2.048 3.748 1.574 3.347 1.202C3.252 1.113 3.088 1.125 3.03 1.242C2.628 2.059 2.168 3.82 5.248 6.115C5.82 6.494 6.31 6.785 6.574 7.637C6.72 8.104 6.157 9.168 6.061 9.368C5.157 11.27 5.089 12.19 4.926 13.742";
+        private static System.Drawing.Drawing2D.GraphicsPath whalePathCache = null;
+
+        private static System.Drawing.Drawing2D.GraphicsPath BuildWhalePath(Rectangle box)
+        {
+            // 解析 SVG 路径（仅 M/L/C/Z 绝对命令），缩放平移到目标方框
+            var path = new System.Drawing.Drawing2D.GraphicsPath();
+            var tokens = Regex.Matches(WhalePathD, @"[MLCZ]|-?\d+(?:\.\d+)?");
+            int i = 0;
+            PointF cur = new PointF(0, 0), start = new PointF(0, 0);
+            float sx = box.Width / 16f, syy = box.Height / 16f;
+            Func<float, float> TX = delegate(float x) { return box.X + x * sx; };
+            Func<float, float> TY = delegate(float y) { return box.Y + y * syy; };
+            while (i < tokens.Count)
+            {
+                string cmd = tokens[i].Value;
+                i++;
+                if (cmd == "M" || cmd == "L")
+                {
+                    float x = float.Parse(tokens[i].Value, System.Globalization.CultureInfo.InvariantCulture), y = float.Parse(tokens[i + 1].Value, System.Globalization.CultureInfo.InvariantCulture);
+                    i += 2;
+                    cur = new PointF(x, y);
+                    if (cmd == "M") { start = cur; path.StartFigure(); }
+                    else path.AddLine(TX(cur.X), TY(cur.Y), TX(cur.X), TY(cur.Y));
+                }
+                else if (cmd == "C")
+                {
+                    float x1 = float.Parse(tokens[i].Value, System.Globalization.CultureInfo.InvariantCulture), y1 = float.Parse(tokens[i + 1].Value, System.Globalization.CultureInfo.InvariantCulture);
+                    float x2 = float.Parse(tokens[i + 2].Value, System.Globalization.CultureInfo.InvariantCulture), y2 = float.Parse(tokens[i + 3].Value, System.Globalization.CultureInfo.InvariantCulture);
+                    float x = float.Parse(tokens[i + 4].Value, System.Globalization.CultureInfo.InvariantCulture), y = float.Parse(tokens[i + 5].Value, System.Globalization.CultureInfo.InvariantCulture);
+                    i += 6;
+                    path.AddBezier(TX(cur.X), TY(cur.Y), TX(x1), TY(y1), TX(x2), TY(y2), TX(x), TY(y));
+                    cur = new PointF(x, y);
+                }
+                else if (cmd == "Z")
+                {
+                    path.CloseFigure();
+                    cur = start;
+                }
+            }
+            return path;
+        }
+
+        private void DrawWhaleTail(Graphics g, Rectangle box, Color col)
+        {
+            try
+            {
+                if (whalePathCache == null) whalePathCache = BuildWhalePath(new Rectangle(0, 0, 16, 16));
+                var st = g.Save();
+                g.TranslateTransform(box.X, box.Y);
+                float sc = box.Width / 16f;
+                using (var m = new System.Drawing.Drawing2D.Matrix(sc, 0, 0, sc, 0, 0))
+                {
+                    var path = (System.Drawing.Drawing2D.GraphicsPath)whalePathCache.Clone();
+                    path.Transform(m);
+                    using (var pen = new Pen(col, 1f)) g.DrawPath(pen, path);
+                    path.Dispose();
+                }
+                g.Restore(st);
+            }
+            catch { }
+        }
+
+        private static bool TryExitCode(string output, out int code)
+        {
+            code = 0;
+            if (string.IsNullOrEmpty(output)) return false;
+            var m = Regex.Match(output, @"(?:^|\n)\s*exit[:\s]+(-?\d+)");
+            if (!m.Success) return false;
+            return int.TryParse(m.Groups[1].Value, out code);
         }
 
         // 新出现的块记下出现时刻，之后按 FadeMs 淡入；整页换掉（首次载入、切会话）不做淡入
@@ -6181,10 +8772,7 @@ namespace HalcyonDesktop
         public string Note;
 
         public static DocRow H(string t) { var r = new DocRow(); r.Kind = 0; r.Text = t; return r; }
-        public static DocRow KV(string k, string v) { var r = new DocRow(); r.Kind = 1; r.Label = k; r.Text = v; return r; }
-        public static DocRow KVN(string k, string v, string n) { var r = new DocRow(); r.Kind = 1; r.Label = k; r.Text = v; r.Note = n; return r; }
         public static DocRow P(string t) { var r = new DocRow(); r.Kind = 2; r.Text = t; return r; }
-        public static DocRow Item(string t, string n) { var r = new DocRow(); r.Kind = 4; r.Text = t; r.Note = n; return r; }
         public static DocRow Gap(int n) { var r = new DocRow(); r.Kind = 3; r.Text = n.ToString(); return r; }
     }
 
@@ -6312,127 +8900,6 @@ namespace HalcyonDesktop
         }
     }
 
-    public class OverviewPage : Panel
-    {
-        private TabBar tabs;
-        private DocView doc;
-        private int current = 0;
-
-        public OverviewPage()
-        {
-            BackColor = Theme.WinBg;
-            doc = new DocView();
-            doc.Dock = DockStyle.Fill;
-            tabs = new TabBar();
-            tabs.Dock = DockStyle.Top;
-            tabs.SetTabs(new List<string> { "模型分工", "模型服务" });
-            tabs.SelectedChanged += delegate(int i) { current = i; RefreshData(); };
-            Controls.Add(doc);
-            Controls.Add(tabs);
-        }
-
-        public void Activate() { RefreshData(); }
-
-        private void RefreshData()
-        {
-            int tab = current;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                List<DocRow> rows;
-                try { rows = tab == 0 ? BuildRouting() : BuildServices(); }
-                catch (Exception ex)
-                {
-                    rows = new List<DocRow>();
-                    rows.Add(DocRow.P("读取失败：" + ex.Message));
-                }
-                Ui.Invoke(doc, delegate { if (!doc.IsDisposed && current == tab) doc.SetRows(rows); });
-            });
-        }
-
-        private static DocRow BindRow(string label, Dictionary<string, object> bindings,
-            Dictionary<string, Dictionary<string, object>> modelsById,
-            Dictionary<string, Dictionary<string, object>> providers, string key)
-        {
-            string id = "";
-            if (bindings != null && bindings.ContainsKey(key) && bindings[key] != null)
-                id = Convert.ToString(bindings[key]);
-            if (string.IsNullOrEmpty(id)) return DocRow.KV(label, "未配置");
-            Dictionary<string, object> m;
-            if (!modelsById.TryGetValue(id, out m)) return DocRow.KV(label, id);
-            Dictionary<string, object> pv;
-            string pname = "";
-            if (providers.TryGetValue(J.S(m, "provider"), out pv)) pname = J.S(pv, "name");
-            return DocRow.KVN(label, J.S(m, "name") + " · " + J.S(m, "model"), pname);
-        }
-
-        private static List<DocRow> BuildRouting()
-        {
-            var mc = Api.CoreObj("/api/model-config");
-            var st = Api.CoreObj("/api/status");
-            var rows = new List<DocRow>();
-
-            var providers = new Dictionary<string, Dictionary<string, object>>();
-            foreach (var p in J.ListOf(mc, "providers")) providers[J.S(p, "id")] = p;
-            var modelsById = new Dictionary<string, Dictionary<string, object>>();
-            foreach (var m in J.ListOf(mc, "models")) modelsById[J.S(m, "id")] = m;
-            var bindings = J.ObjF(mc, "bindings");
-
-            rows.Add(DocRow.H("模型分工"));
-            rows.Add(BindRow("对话模型", bindings, modelsById, providers, "chat"));
-            rows.Add(BindRow("向量模型", bindings, modelsById, providers, "embedding"));
-            rows.Add(BindRow("重排序模型", bindings, modelsById, providers, "rerank"));
-            rows.Add(BindRow("图像生成模型", bindings, modelsById, providers, "image"));
-            rows.Add(BindRow("语音识别模型", bindings, modelsById, providers, "stt"));
-            rows.Add(BindRow("语音合成模型", bindings, modelsById, providers, "tts"));
-
-            rows.Add(DocRow.Gap(6));
-            rows.Add(DocRow.H("使用配置"));
-            var clock = J.ObjF(st, "clock");
-            string lt = J.S(clock, "local");
-            if (lt.Length > 0) lt = lt + "  " + J.S(clock, "weekday");
-            rows.Add(DocRow.KV("当前时间", lt.Length > 0 ? lt : "—"));
-            rows.Add(DocRow.KV("当前人格", J.S(st, "personaName") + "（" + J.S(st, "persona") + "）"));
-            string perm = J.S(st, "permission");
-            string permText = perm == "full" ? "工具可直接执行（full）" : perm == "ask" ? "安全工具可直接执行（ask）" : perm == "off" ? "工具已关闭（off）" : perm;
-            rows.Add(DocRow.KV("会话权限", permText));
-            var mem = J.ObjF(st, "memory");
-            rows.Add(DocRow.KV("记忆", J.S(mem, "files") + " 个文件 · " + Ui.FormatBytes(J.N(mem, "bytes"))));
-            return rows;
-        }
-
-        private static List<DocRow> BuildServices()
-        {
-            var mc = Api.CoreObj("/api/model-config");
-            var rows = new List<DocRow>();
-            var provs = J.ListOf(mc, "providers");
-            var pnames = new Dictionary<string, string>();
-            rows.Add(DocRow.H("模型服务"));
-            foreach (var p in provs)
-            {
-                string pid = J.S(p, "id");
-                string nm = J.S(p, "name");
-                pnames[pid] = nm;
-                string head = nm + "  ·  " + J.S(p, "protocol");
-                string note = J.S(p, "base_url") + "  ·  " + (J.B(p, "enabled") ? "已启用" : "已停用")
-                    + (J.B(p, "has_key") ? "  ·  密钥已配置" : "  ·  未配置密钥");
-                string px = J.S(p, "proxy_url");
-                if (px.Length > 0) note += "  ·  代理 " + px;
-                rows.Add(DocRow.Item(head, note));
-            }
-            rows.Add(DocRow.Gap(8));
-            rows.Add(DocRow.H("模型"));
-            foreach (var m in J.ListOf(mc, "models"))
-            {
-                string pname;
-                if (!pnames.TryGetValue(J.S(m, "provider"), out pname)) pname = J.S(m, "provider");
-                string head = J.S(m, "name") + "  →  " + J.S(m, "model");
-                string note = J.S(m, "type") + "  ·  " + (J.B(m, "enabled") ? "已启用" : "未启用") + "  ·  " + pname;
-                rows.Add(DocRow.Item(head, note));
-            }
-            return rows;
-        }
-    }
-
     public class PluginsPage : Panel
     {
         private TabBar tabs;
@@ -6522,38 +8989,6 @@ namespace HalcyonDesktop
             NavigateCurrent();
         }
 
-        private void RefreshList()
-        {
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    var st = Api.CoreObj("/api/status");
-                    var rows = new List<DocRow>();
-                    rows.Add(DocRow.H("插件管理"));
-                    foreach (var p in J.ListOf(st, "plugins"))
-                    {
-                        if (J.B(p, "builtin")) continue;
-                        string name = J.S(p, "name");
-                        string id = J.S(p, "id");
-                        string desc = J.S(p, "description");
-                        string state = J.B(p, "enabled") ? "已启用" : "已停用";
-                        string ver = J.S(p, "version");
-                        string note = id + "  ·  v" + ver + "  ·  " + state;
-                        if (desc.Length > 0) note += "  ·  " + desc;
-                        rows.Add(DocRow.Item(name + "  ·  " + state, note));
-                    }
-                    Ui.Invoke(doc, delegate { if (current == 0) doc.SetRows(rows); });
-                }
-                catch (Exception ex)
-                {
-                    var rows = new List<DocRow>();
-                    rows.Add(DocRow.P("读取插件列表失败：" + ex.Message));
-                    Ui.Invoke(doc, delegate { if (current == 0) doc.SetRows(rows); });
-                }
-            });
-        }
-
         private void EnsureWeb()
         {
             if (web != null) return;
@@ -6592,7 +9027,7 @@ namespace HalcyonDesktop
     }
 
     // 设置悬浮窗：DSH 风格居中面板 + 左侧分类导航。对话模式是第一个子页面。
-    public class SettingsPage : Panel
+    public class SettingsPage : Panel, IWheelTarget
     {
         public string Mode = "bubble"; // bubble 聊天模式（默认） | dsh 工作模式
         public string TranscriptView = "standard"; // compact | standard | detailed | verbose
@@ -6666,7 +9101,6 @@ namespace HalcyonDesktop
 
         private TextBox segMaxBox, segRegexBox, segCleanupBox;
         private bool segSyncing = false;
-        private bool segDirty = false;
         private string segStatus = "";
         private int segStatusKind = 0; // 0 普通/未保存, 1 成功, 2 错误
         private bool hoverSegToggle = false, hoverSegSave = false, hoverSegReset = false;
@@ -7120,7 +9554,6 @@ namespace HalcyonDesktop
             tb.TextChanged += delegate
             {
                 if (segSyncing) return;
-                segDirty = true;
                 if (segStatusKind != 2)
                 {
                     segStatus = "有未保存的更改";
@@ -7151,7 +9584,6 @@ namespace HalcyonDesktop
                 if (segCleanupBox != null) segCleanupBox.Text = InnerOfCleanup(SegCleanup);
             }
             finally { segSyncing = false; }
-            segDirty = false;
         }
 
         private bool SegFail(string msg, int row)
@@ -7224,7 +9656,6 @@ namespace HalcyonDesktop
                 segRegexBox.Text = rxInner;
                 segCleanupBox.Text = clInner;
                 segSyncing = false;
-                segDirty = false;
                 segStatus = "已保存，立即生效";
                 segStatusKind = 1;
                 LayoutSegControls();
@@ -8293,6 +10724,14 @@ namespace HalcyonDesktop
             return 0;
         }
 
+        // 对话模式页「聊天模式 / 工作模式」两行的焦点框：只框住文字与按钮所在的内容区，
+        // 不再按整行 RowH 外扩压到行底的分割线；左右各多留 8px，别紧贴文字和按钮
+        private Rectangle RowFocusRect(int i)
+        {
+            var r = RowRect(i);
+            return new Rectangle(r.X - 8, r.Y + 6, r.Width + 16, 58);
+        }
+
         private Rectangle FocusRect(int i)
         {
             if (active == 0)
@@ -8318,8 +10757,8 @@ namespace HalcyonDesktop
             }
             else if (active == 2)
             {
-                if (i == 0) return RowRect(0);
-                if (i == 1) return RowRect(1);
+                if (i == 0) return RowFocusRect(0);
+                if (i == 1) return RowFocusRect(1);
                 if (Mode == "dsh")
                 {
                     if (i >= 2 && i <= 4) return SettingSelectRect(i - 2);
@@ -8381,7 +10820,6 @@ namespace HalcyonDesktop
                         segInkTarget = SegEnabled ? 1f : 0f;
                         if (SegEnabled) segSplashT = 0f;
                         StartSegAnim();
-                        segDirty = true;
                         if (segStatusKind != 2) { segStatus = "有未保存的更改"; segStatusKind = 0; }
                         LayoutSegControls();
                         Invalidate();
@@ -9024,6 +11462,8 @@ namespace HalcyonDesktop
         {
             base.OnMouseDown(e);
             Focus();
+            // 键盘焦点框只在按 Tab 用键盘操作时显示：鼠标一操作就收起
+            if (kbdFocus >= 0) { kbdFocus = -1; Invalidate(); }
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -9198,6 +11638,7 @@ namespace HalcyonDesktop
         {
             base.OnMouseClick(e);
             if (e.Button != MouseButtons.Left) return;
+            kbdFocus = -1;   // 鼠标操作不显示键盘焦点框，按 Tab 才显示
             if (openStartPage)
             {
                 var sm = StartMenuRect();
@@ -9340,7 +11781,6 @@ namespace HalcyonDesktop
                 {
                     openStartPage = true;
                     hoverStartMenu = -1;
-                    kbdFocus = 0;
                     Invalidate();
                     return;
                 }
@@ -9387,7 +11827,6 @@ namespace HalcyonDesktop
                 {
                     openFontMenu = true;
                     hoverFontMenu = -1;
-                    kbdFocus = FontFamilyFocusIndex();
                     Invalidate();
                     return;
                 }
@@ -9414,7 +11853,6 @@ namespace HalcyonDesktop
                     {
                         openSetting = i;
                         hoverMenu = -1;
-                        kbdFocus = i;
                         Invalidate();
                         return;
                     }
@@ -9428,7 +11866,6 @@ namespace HalcyonDesktop
                     segInkTarget = SegEnabled ? 1f : 0f;
                     if (SegEnabled) segSplashT = 0f;
                     StartSegAnim();
-                    segDirty = true;
                     if (segStatusKind != 2)
                     {
                         segStatus = "有未保存的更改";
@@ -9556,18 +11993,28 @@ namespace HalcyonDesktop
             if (BusyEnterChanged != null) BusyEnterChanged(v);
         }
 
+        private double wheelCarry = 0;
+
+        public bool WheelAt(Point clientPoint, int delta)
+        {
+            if (active != 0) return false;
+            int max = GeneralMaxScroll();
+            if (max <= 0) return false;
+            int px = WheelUtil.Px(delta, 56, ref wheelCarry);
+            if (px == 0) return true;
+            int ns = generalScroll - px;
+            if (ns < 0) ns = 0;
+            if (ns > max) ns = max;
+            if (ns == generalScroll) return true;
+            generalScroll = ns;
+            Invalidate();
+            return true;
+        }
+
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (active != 0) return;
-            int max = GeneralMaxScroll();
-            if (max <= 0) return;
-            int ns = generalScroll - (e.Delta / 120) * 56;
-            if (ns < 0) ns = 0;
-            if (ns > max) ns = max;
-            if (ns == generalScroll) return;
-            generalScroll = ns;
-            Invalidate();
+            WheelAt(e.Location, e.Delta);
         }
 
         public void ApplyTheme()
@@ -9759,370 +12206,19 @@ namespace HalcyonDesktop
         }
     }
 
-    public class PersonaMemoryPage : Panel
-    {
-        private TabBar tabs;
-        private Panel personaView;
-        private Label head;
-        private TextBox promptBox;
-        private Label foot;
-        private Button saveBtn;
-        private DocView memView;
-        private int current = 0;
-        private string personaId = "";
-        private string personaRevision = "";
-        private bool loadingText = false;
-        private bool saving = false;
-
-        public PersonaMemoryPage()
-        {
-            BackColor = Theme.WinBg;
-
-            tabs = new TabBar();
-            tabs.Dock = DockStyle.Top;
-            tabs.SetTabs(new List<string> { "人格配置", "记忆管理" });
-            tabs.SelectedChanged += delegate(int i) { current = i; ShowTab(); };
-
-            memView = new DocView();
-            memView.Dock = DockStyle.Fill;
-            memView.Visible = false;
-
-            personaView = new Panel();
-            personaView.Dock = DockStyle.Fill;
-            personaView.BackColor = Theme.WinBg;
-
-            var headHost = new Panel();
-            headHost.Dock = DockStyle.Top;
-            headHost.Height = 54;
-            headHost.BackColor = Theme.WinBg;
-            headHost.Padding = new Padding(26, 10, 22, 10);
-
-            head = new Label();
-            head.AutoSize = false;
-            head.Dock = DockStyle.Fill;
-            head.TextAlign = ContentAlignment.MiddleLeft;
-            head.ForeColor = Theme.TextSec;
-            head.Font = new Font("Microsoft YaHei UI", 9.5F);
-            head.BackColor = Theme.WinBg;
-            head.Text = "人格配置";
-
-            saveBtn = new Button();
-            saveBtn.Text = "保存";
-            saveBtn.Width = 84;
-            saveBtn.Height = 30;
-            saveBtn.FlatStyle = FlatStyle.Flat;
-            saveBtn.FlatAppearance.BorderSize = 0;
-            saveBtn.BackColor = Theme.Accent;
-            saveBtn.ForeColor = Theme.OnAccent;
-            saveBtn.Font = new Font("Microsoft YaHei UI", 9F);
-            saveBtn.Cursor = Cursors.Hand;
-            saveBtn.Dock = DockStyle.Right;
-            saveBtn.Click += delegate { SavePersona(); };
-
-            headHost.Controls.Add(head);
-            headHost.Controls.Add(saveBtn);
-
-            var boxWrap = new Panel();
-            boxWrap.Dock = DockStyle.Fill;
-            boxWrap.BackColor = Theme.WinBg;
-            boxWrap.Padding = new Padding(26, 4, 20, 8);
-
-            promptBox = new TextBox();
-            promptBox.Dock = DockStyle.Fill;
-            promptBox.Multiline = true;
-            promptBox.AcceptsReturn = true;
-            promptBox.ScrollBars = ScrollBars.Vertical;
-            promptBox.BorderStyle = BorderStyle.None;
-            promptBox.BackColor = Theme.InputBg;
-            promptBox.ForeColor = Theme.TextPri;
-            promptBox.Font = new Font("Microsoft YaHei UI", 10F);
-            promptBox.TextChanged += delegate
-            {
-                if (loadingText || saving) return;
-                foot.Text = "有未保存的修改";
-            };
-            boxWrap.Controls.Add(promptBox);
-
-            foot = new Label();
-            foot.Dock = DockStyle.Bottom;
-            foot.Height = 30;
-            foot.Padding = new Padding(28, 0, 0, 0);
-            foot.TextAlign = ContentAlignment.MiddleLeft;
-            foot.ForeColor = Theme.TextTer;
-            foot.Font = new Font("Microsoft YaHei UI", 8.5F);
-            foot.BackColor = Theme.WinBg;
-            foot.Text = "";
-
-            personaView.Controls.Add(boxWrap);
-            personaView.Controls.Add(headHost);
-            personaView.Controls.Add(foot);
-
-            Controls.Add(memView);
-            Controls.Add(personaView);
-            Controls.Add(tabs);
-            memView.Visible = false;
-        }
-
-        public void Activate()
-        {
-            if (current == 0) LoadPersona();
-            else LoadMemory();
-        }
-
-        private void ShowTab()
-        {
-            personaView.Visible = current == 0;
-            memView.Visible = current == 1;
-            if (current == 0) LoadPersona();
-            else LoadMemory();
-        }
-
-        private void LoadPersona()
-        {
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    var mc = Api.CoreObj("/api/model-config");
-                    var st = Api.CoreObj("/api/status");
-                    string pid = J.S(mc, "activePersona");
-                    if (pid.Length == 0) pid = J.S(st, "persona");
-                    var pd = Api.CoreObj("/api/persona?id=" + Uri.EscapeDataString(pid));
-                    string prompt = J.S(pd, "prompt");
-                    string rev = J.S(pd, "revision");
-                    string pname = J.S(st, "personaName");
-                    Ui.Invoke(this, delegate
-                    {
-                        personaId = pid;
-                        personaRevision = rev;
-                        loadingText = true;
-                        promptBox.Text = prompt;
-                        loadingText = false;
-                        head.Text = "人格 · " + pname + "（" + pid + "）";
-                        foot.Text = "已保存";
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Ui.Invoke(this, delegate { foot.Text = "读取失败：" + ex.Message; });
-                }
-            });
-        }
-
-        private void SavePersona()
-        {
-            if (saving || personaId.Length == 0) return;
-            string text = promptBox.Text;
-            if (text.Trim().Length == 0) { foot.Text = "人格内容不能为空"; return; }
-            saving = true;
-            foot.Text = "保存中…";
-            string pid = personaId;
-            string rev = personaRevision;
-            string prompt = text;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    var body = new Dictionary<string, object>();
-                    body["id"] = pid;
-                    body["prompt"] = prompt;
-                    body["revision"] = rev;
-                    var js = new JavaScriptSerializer();
-                    Api.CorePost("/api/persona", js.Serialize(body));
-                    var pd = Api.CoreObj("/api/persona?id=" + Uri.EscapeDataString(pid));
-                    string newRev = J.S(pd, "revision");
-                    Ui.Invoke(this, delegate
-                    {
-                        saving = false;
-                        personaRevision = newRev;
-                        foot.Text = "已保存";
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Ui.Invoke(this, delegate { saving = false; foot.Text = "保存失败：" + ex.Message; });
-                }
-            });
-        }
-
-        private void LoadMemory()
-        {
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    var m = Api.CoreObj("/api/memory");
-                    var rows = new List<DocRow>();
-                    rows.Add(DocRow.H("记忆总览"));
-                    rows.Add(DocRow.KV("根目录", J.S(m, "root")));
-                    rows.Add(DocRow.KV("文件", J.S(m, "files") + " 个  ·  " + Ui.FormatBytes(J.N(m, "bytes"))));
-                    var facts = J.ObjF(m, "facts");
-                    rows.Add(DocRow.KV("独立事实", J.S(facts, "count") + " 条"));
-                    var ss = J.ObjF(m, "sessions");
-                    rows.Add(DocRow.KV("会话", J.S(ss, "count") + " 个"));
-                    var su = J.ObjF(m, "summaries");
-                    rows.Add(DocRow.KV("摘要", J.S(su, "count") + " 篇  ·  " + Ui.FormatBytes(J.N(su, "bytes"))));
-                    rows.Add(DocRow.KV("状态", J.B(m, "busy") ? "忙碌中" : "空闲"));
-                    rows.Add(DocRow.Gap(8));
-                    rows.Add(DocRow.H("会话列表"));
-                    foreach (var s in J.ListOf(ss, "items"))
-                    {
-                        string nm = J.S(s, "name");
-                        if (nm.Length == 0) nm = J.S(s, "id");
-                        string note = Ui.FormatBytes(J.N(s, "bytes")) + "  ·  更新于 " + Ui.FmtLocal(J.S(s, "updated_at"));
-                        rows.Add(DocRow.Item(nm, note));
-                    }
-                    Ui.Invoke(memView, delegate { if (current == 1) memView.SetRows(rows); });
-                }
-                catch (Exception ex)
-                {
-                    var rows = new List<DocRow>();
-                    rows.Add(DocRow.P("读取失败：" + ex.Message));
-                    Ui.Invoke(memView, delegate { if (current == 1) memView.SetRows(rows); });
-                }
-            });
-        }
-    }
-
-    // 会话切换下拉：列出全部会话（含网页端、QQ 等其它前端产生的历史），点一条就切过去看
-    public class SessionPopup : Form
-    {
-        private readonly List<SessionItem> items;
-        private readonly string activeId;
-        private readonly Action<string> onPick;
-        private readonly ListBox list;
-        private readonly Font titleFont = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
-        private readonly Font subFont = new Font("Microsoft YaHei UI", 8.5F);
-        private readonly Font timeFont = new Font("Microsoft YaHei UI", 7.5F);
-        private int hover = -1;
-
-        public SessionPopup(List<SessionItem> items, string activeId, Action<string> onPick)
-        {
-            this.items = items ?? new List<SessionItem>();
-            this.activeId = activeId ?? "";
-            this.onPick = onPick;
-            FormBorderStyle = FormBorderStyle.None;
-            ShowInTaskbar = false;
-            StartPosition = FormStartPosition.Manual;
-            BackColor = Theme.PopupBorder;
-            Padding = new Padding(1);
-            DoubleBuffered = true;
-            Width = 330;
-            int n = Math.Max(1, Math.Min(this.items.Count, 8));
-            Height = n * 56 + 8;
-
-            list = new ListBox();
-            list.Dock = DockStyle.Fill;
-            list.BorderStyle = BorderStyle.None;
-            list.BackColor = Theme.PopupBg;
-            list.ForeColor = Theme.TextPri;
-            list.DrawMode = DrawMode.OwnerDrawFixed;
-            list.ItemHeight = 54;
-            list.IntegralHeight = false;
-            list.DrawItem += DrawItem;
-            list.MouseMove += delegate(object s, MouseEventArgs me)
-            {
-                int idx = list.IndexFromPoint(me.Location);
-                if (idx != hover) { hover = idx; list.Invalidate(); }
-            };
-            list.MouseLeave += delegate { if (hover != -1) { hover = -1; list.Invalidate(); } };
-            list.Click += delegate(object s, EventArgs me)
-            {
-                var mp = list.PointToClient(Cursor.Position);
-                int idx = list.IndexFromPoint(mp);
-                if (idx >= 0) Pick(idx);
-            };
-            foreach (var it in this.items) list.Items.Add(it);
-            Controls.Add(list);
-            Deactivate += delegate { Close(); };
-            KeyPreview = true;
-            KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) Close(); };
-        }
-
-        private void Pick(int idx)
-        {
-            if (idx < 0 || idx >= items.Count) return;
-            string id = items[idx].Id;
-            Close();
-            if (onPick != null) onPick(id);
-        }
-
-        private void DrawItem(object sender, DrawItemEventArgs e)
-        {
-            if (e.Index < 0 || e.Index >= items.Count) return;
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var bg = new SolidBrush(Theme.PopupBg)) g.FillRectangle(bg, e.Bounds);
-            var it = items[e.Index];
-            bool sel = it.Id == activeId;
-            bool hov = e.Index == hover;
-            var r = new Rectangle(e.Bounds.X + 6, e.Bounds.Y + 4, e.Bounds.Width - 12, 46);
-            if (sel || hov)
-            {
-                using (var p = Ui.RoundRect(r, 10))
-                using (var b = new SolidBrush(sel ? Theme.SideSel : Theme.SideHover))
-                    g.FillPath(b, p);
-            }
-            string title = string.IsNullOrEmpty(it.Title) ? (it.Name ?? it.Id ?? "") : it.Title;
-            string t = FmtLocal(it.UpdatedAt);
-            int tw = 0;
-            if (t.Length > 0)
-            {
-                var tsz = TextRenderer.MeasureText(t, timeFont);
-                tw = tsz.Width + 10;
-                TextRenderer.DrawText(g, t, timeFont, new Rectangle(r.Right - tsz.Width - 10, r.Y + 8, tsz.Width, 18), Theme.TextTer,
-                    TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            }
-            TextRenderer.DrawText(g, title, titleFont, new Rectangle(r.X + 12, r.Y + 5, r.Width - 24 - tw, 20),
-                sel ? Theme.TextPri : Theme.TextSec, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-            string pv = it.Preview ?? "";
-            if (pv.Length == 0) pv = it.Platform == "qq" ? "QQ 会话" : "暂无消息";
-            TextRenderer.DrawText(g, pv, subFont, new Rectangle(r.X + 12, r.Y + 25, r.Width - 24, 18), Theme.TextTer,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-        }
-
-        private static string FmtLocal(string iso)
-        {
-            if (string.IsNullOrEmpty(iso)) return "";
-            DateTime d;
-            if (DateTime.TryParse(iso, null, System.Globalization.DateTimeStyles.RoundtripKind, out d))
-            {
-                var lt = d.ToLocalTime();
-                return lt.Date == DateTime.Today ? lt.ToString("HH:mm") : lt.ToString("MM-dd HH:mm");
-            }
-            return "";
-        }
-
-        public void ShowBelow(Point screenPt)
-        {
-            var wa = Screen.FromPoint(screenPt).WorkingArea;
-            int x = Math.Max(wa.Left + 4, Math.Min(screenPt.X, wa.Right - Width - 4));
-            int y = screenPt.Y;
-            if (y + Height > wa.Bottom - 4) y = Math.Max(wa.Top + 4, screenPt.Y - Height - 40);
-            Location = new Point(x, y);
-            Show();
-            Activate();
-        }
-    }
-
     public class ChatHeader : Control
     {
         private string session = "";
         private string status = "连接中…";
         private Color dot = Theme.Warn;
         private readonly Font titleFont = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold);
-        private readonly Font chipFont = new Font("Microsoft YaHei UI", 8.5F);
         private readonly Font statusFont = new Font("Microsoft YaHei UI", 8.5F);
         private List<SessionItem> items = new List<SessionItem>();
         private string activeId = "";
-        private Rectangle chipRect = Rectangle.Empty;
         private Rectangle statusRect = Rectangle.Empty;
         private bool statusActionable = false;
         private bool statusHover = false;
-        private bool chipHover = false;
-        private SessionPopup popup = null;
         private System.Windows.Forms.Timer dotTimer;
-        public event Action<string> SessionPicked;
         public event EventHandler StatusClicked;
         // 搜索框（对话内关键词搜索）
         private TextBox searchBox;
@@ -10218,13 +12314,6 @@ namespace HalcyonDesktop
             base.OnMouseDown(e);
             if (searchPill.IsEmpty || !searchPill.Contains(e.Location)) BlurSearch();
         }
-
-        public Rectangle StatusScreenRect()
-        {
-            if (statusRect.IsEmpty) return Rectangle.Empty;
-            try { return RectangleToScreen(statusRect); } catch { return Rectangle.Empty; }
-        }
-
         public void ApplyTheme()
         {
             BackColor = Theme.WinBg;
@@ -10262,14 +12351,6 @@ namespace HalcyonDesktop
             if (n.Length > 16) return n.Substring(0, 14) + "…";
             return n;
         }
-
-        public void SetStatusActionable(bool on)
-        {
-            statusActionable = on;
-            if (!on && statusHover) { statusHover = false; Cursor = Cursors.Default; }
-            Invalidate();
-        }
-
         public void SetStatus(string text, Color c)
         {
             if (status == text && dot == c) return;
@@ -10290,7 +12371,6 @@ namespace HalcyonDesktop
             int colX = 28 + Math.Max(0, (Width - 56 - 860) / 2);
             TextRenderer.DrawText(g, "对话", titleFont, new Rectangle(colX, 0, 80, Height), Theme.TextPri,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            chipRect = Rectangle.Empty;
             var ssz = TextRenderer.MeasureText(status, statusFont);
             int sx = Width - colX - ssz.Width;
             statusRect = new Rectangle(sx - 16, 0, ssz.Width + 22, Height);
@@ -10491,10 +12571,48 @@ namespace HalcyonDesktop
         private int hoverSession = -1;
         private string activePersonaId = "";
         private string activePersonaName = "";
-        // 本地回显：刚发出去的图片按消息文本/时间挂回对应用户气泡（历史事件不存图片字节，重启后只留「[图片 N 张]」文字）
+        // 本地回显：刚发出去的图片按消息文本/时间挂回对应用户气泡（旧版回退；新版由插件 /api/image 提供历史图片）
         private class SentEcho { public string Text; public string Key; public List<Image> Imgs; public DateTime At; public bool Used; }
         private readonly List<SentEcho> echoes = new List<SentEcho>();
         private readonly object echoLock = new object();
+        // 插件存档的带图消息图片：/api/messages 的用户事件带 images 元数据，按 messageId#i 从 /api/image 取回并缓存
+        private readonly Dictionary<string, Image> remoteImgCache = new Dictionary<string, Image>();
+        private readonly object remoteImgLock = new object();
+
+        private List<Image> LoadRemoteImages(string mid, object imgsObj)
+        {
+            var arr = imgsObj as object[];
+            if (arr == null || arr.Length == 0 || string.IsNullOrEmpty(mid)) return null;
+            var list = new List<Image>();
+            for (int i = 0; i < arr.Length; i++)
+            {
+                var md = arr[i] as Dictionary<string, object>;
+                int idx = i;
+                if (md != null && md.ContainsKey("i")) { try { idx = Convert.ToInt32(md["i"]); } catch { idx = i; } }
+                string key = mid + "#" + idx;
+                Image img = null;
+                lock (remoteImgLock) { remoteImgCache.TryGetValue(key, out img); }
+                if (img == null)
+                {
+                    try
+                    {
+                        byte[] bytes = Api.GetBytes(Api.PluginBase + "/api/image?id=" + Uri.EscapeDataString(mid) + "&i=" + idx);
+                        using (var ms = new MemoryStream(bytes))
+                        using (var tmp = new Bitmap(ms))
+                        {
+                            img = new Bitmap(tmp);
+                        }
+                        lock (remoteImgLock)
+                        {
+                            if (remoteImgCache.Count < 200) remoteImgCache[key] = img;
+                        }
+                    }
+                    catch { img = null; }
+                }
+                if (img != null) list.Add(img);
+            }
+            return list.Count > 0 ? list : null;
+        }
 
         public ChatPage()
         {
@@ -10912,6 +13030,24 @@ namespace HalcyonDesktop
             });
         }
 
+        private static List<ReasonPart> ParseReasonParts(Dictionary<string, object> d) { return ParsePartList(d, "reasoning_parts"); }
+        private static List<ReasonPart> ParseInterimParts(Dictionary<string, object> d) { return ParsePartList(d, "interim_parts"); }
+        private static List<ReasonPart> ParsePartList(Dictionary<string, object> d, string key)
+        {
+            if (d == null || !d.ContainsKey(key) || !(d[key] is object[])) return null;
+            var arr = (object[])d[key];
+            var list = new List<ReasonPart>();
+            foreach (var o in arr)
+            {
+                var pd = o as Dictionary<string, object>;
+                if (pd == null) continue;
+                string tx = J.S(pd, "text");
+                if (string.IsNullOrWhiteSpace(tx)) continue;
+                list.Add(new ReasonPart { text = tx, ts = J.S(pd, "ts") });
+            }
+            return list.Count > 0 ? list : null;
+        }
+
         private static List<TraceStep> ParseSteps(Dictionary<string, object> tr)
         {
             var sarr = tr != null && tr.ContainsKey("steps") ? tr["steps"] as object[] : null;
@@ -10921,9 +13057,19 @@ namespace HalcyonDesktop
             {
                 var sd = so as Dictionary<string, object>;
                 if (sd == null) continue;
-                res.Add(new TraceStep { Name = J.S(sd, "name"), Label = J.S(sd, "label"), Category = J.S(sd, "category"), Ok = J.B(sd, "ok"), Ms = J.N(sd, "ms"), Detail = J.S(sd, "detail"), Action = J.S(sd, "action") });
+                res.Add(new TraceStep { Name = J.S(sd, "name"), Label = J.S(sd, "label"), Category = J.S(sd, "category"), Ok = J.B(sd, "ok"), Ms = J.N(sd, "ms"), Detail = J.S(sd, "detail"), Action = J.S(sd, "action"), ts = J.S(sd, "ts"),
+                    Id = J.S(sd, "id"), Status = J.S(sd, "status"), Args = J.S(sd, "args"), Output = J.S(sd, "output") });
             }
             return res;
+        }
+
+        private static LiveStatus ParseLiveStatus(Dictionary<string, object> d)
+        {
+            var ld = J.ObjF(d, "liveStatus");
+            if (ld == null) return null;
+            string label = J.S(ld, "label");
+            if (string.IsNullOrEmpty(label)) return null;
+            return new LiveStatus { Phase = J.S(ld, "phase"), Label = label, Detail = J.S(ld, "detail"), Round = (int)J.N(ld, "round"), ElapsedMs = J.N(ld, "elapsedMs") };
         }
 
         private void RefreshMessages()
@@ -10936,6 +13082,7 @@ namespace HalcyonDesktop
                     var d = Api.ParseObj(Api.Get(Api.PluginBase + "/api/messages?all=1&limit=200"));
                     var arr = d.ContainsKey("events") ? d["events"] as object[] : null;
                     var list = new List<Evt>();
+                    var imgSig = new StringBuilder();
                     if (arr != null)
                     {
                         foreach (var o in arr)
@@ -10953,9 +13100,21 @@ namespace HalcyonDesktop
                                 ts = ed.ContainsKey("ts") ? ed["ts"] as string : "",
                                 id = ed.ContainsKey("id") ? ed["id"] as string : "",
                                 personaId = ed.ContainsKey("persona_id") ? ed["persona_id"] as string : "",
-                                personaName = ed.ContainsKey("persona_name") ? ed["persona_name"] as string : ""
+                                personaName = ed.ContainsKey("persona_name") ? ed["persona_name"] as string : "",
+                                replyTs = ed.ContainsKey("reply_ts") ? ed["reply_ts"] as string : ""
                             };
-                            if (role == "user") ev.images = ClaimEcho(text, ev.ts);
+                            if (role == "user")
+                            {
+                                string mid = ed.ContainsKey("external_message_id") ? ed["external_message_id"] as string : "";
+                                List<Image> imgs = null;
+                                object imgsObj;
+                                if (!string.IsNullOrEmpty(mid) && ed.TryGetValue("images", out imgsObj) && imgsObj is object[])
+                                    imgs = LoadRemoteImages(mid, imgsObj);
+                                if (imgs == null || imgs.Count == 0) imgs = ClaimEcho(text, ev.ts);
+                                ev.images = imgs;
+                                imgSig.Append(mid).Append('=').Append(imgs != null ? imgs.Count : 0).Append(';');
+                            }
+                            if (role == "user" && ed.ContainsKey("steered") && ed["steered"] is bool && (bool)ed["steered"]) ev.steered = true;
                             var tr = J.ObjF(ed, "trace");
                             if (tr != null)
                             {
@@ -10967,6 +13126,8 @@ namespace HalcyonDesktop
                                 string rsn = (string)ed["reasoning"];
                                 if (rsn.Length > 0) ev.reasoning = rsn;
                             }
+                            ev.reasonParts = ParseReasonParts(ed);
+                            ev.interimParts = ParseInterimParts(ed);
                             list.Add(ev);
                         }
                     }
@@ -10994,6 +13155,19 @@ namespace HalcyonDesktop
                         qsig.Append(qi[i].Id).Append(':').Append(qi[i].Text).Append('|');
                     int liveChars = 0, reasonChars = 0;
                     long liveMsMax = 0;
+                    // 实时事件（__live）本身不带 persona_name，取本轮最近一条已落盘 AI 消息的人格名/ID 补上，
+                    // 避免渲染时回退到「助手」；一条都没有时留空，交给渲染端回退到当前人格名（/api/status 的 personaName）
+                    string livePname = "", livePid = "";
+                    for (int i = list.Count - 1; i >= 0; i--)
+                    {
+                        if (list[i].role != "assistant") continue;
+                        if (string.IsNullOrEmpty(list[i].personaName)) continue;
+                        livePname = list[i].personaName;
+                        livePid = list[i].personaId ?? "";
+                        break;
+                    }
+                    // 新会话第一条回复还在跑时没有历史 AI 消息可参照，退到当前人格名（/api/status 读到的 personaName）
+                    if (livePname.Length == 0) { livePname = activePersonaName ?? ""; livePid = activePersonaId ?? ""; }
                     var lives = d.ContainsKey("lives") ? d["lives"] as object[] : null;
                     if (lives != null && lives.Length > 0)
                     {
@@ -11009,7 +13183,7 @@ namespace HalcyonDesktop
                             var lsteps = ltr != null ? ParseSteps(ltr) : null;
                             liveChars += ltxt.Length; reasonChars += lrsn.Length;
                             if (lms > liveMsMax) liveMsMax = lms;
-                            list.Add(new Evt { role = "assistant", text = ltxt, ts = "", id = "__live:" + lid, thinkMs = lms, steps = lsteps, reasoning = lrsn });
+                            list.Add(new Evt { role = "assistant", text = ltxt, ts = "", id = "__live:" + lid, replyTs = ld.ContainsKey("reply_ts") ? ld["reply_ts"] as string : "", personaId = livePid, personaName = livePname, thinkMs = lms, steps = lsteps, reasoning = lrsn, reasonParts = ParseReasonParts(ld), interimParts = ParseInterimParts(ld), liveStatus = ParseLiveStatus(ld) });
                         }
                     }
                     else
@@ -11022,13 +13196,40 @@ namespace HalcyonDesktop
                             long lms = ltr != null ? J.N(ltr, "ms") : 0;
                             var lsteps = ltr != null ? ParseSteps(ltr) : null;
                             liveChars = live.Length; reasonChars = liveReason.Length; liveMsMax = lms;
-                            list.Add(new Evt { role = "assistant", text = live, ts = "", id = "__live", thinkMs = lms, steps = lsteps, reasoning = liveReason });
+                            list.Add(new Evt { role = "assistant", text = live, ts = "", id = "__live", replyTs = d.ContainsKey("reply_ts") ? d["reply_ts"] as string : "", personaId = livePid, personaName = livePname, thinkMs = lms, steps = lsteps, reasoning = liveReason, reasonParts = ParseReasonParts(d), interimParts = ParseInterimParts(d), liveStatus = ParseLiveStatus(d) });
                         }
                     }
                     var last = list.Count > 0 ? list[list.Count - 1] : null;
                     int stepSum = 0;
                     for (int i = 0; i < list.Count; i++) if (list[i].steps != null) stepSum += list[i].steps.Count;
-                    string sig = list.Count + "|" + (last != null ? (last.id ?? last.ts ?? "") : "") + "|" + liveChars + "|" + stepSum + "|" + liveMsMax / 1000 + "|" + reasonChars + "|" + qn + "|" + (canSteerNow ? "1" : "0") + "|" + qsig.ToString();
+                    var liveSig = new StringBuilder();
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var le = list[i];
+                        if (le.id == null || !le.id.StartsWith("__live")) continue;
+                        if (le.liveStatus != null)
+                        {
+                            var ls = le.liveStatus;
+                            liveSig.Append(ls.Phase).Append(',').Append(ls.Label).Append(',').Append(ls.Detail).Append(',').Append(ls.Round).Append(',').Append(ls.ElapsedMs / 1000).Append(';');
+                        }
+                        if (le.steps != null)
+                        {
+                            for (int k = 0; k < le.steps.Count; k++)
+                            {
+                                var st = le.steps[k];
+                                if (st == null) continue;
+                                liveSig.Append(st.Id).Append(',').Append(st.Status).Append(',').Append(st.Detail).Append(',').Append(st.Running ? st.Ms / 1000 : st.Ms).Append(',')
+                                    .Append(st.Args != null ? st.Args.Length : 0).Append(',').Append(st.Output != null ? st.Output.Length : 0).Append(';');
+                            }
+                        }
+                        liveSig.Append('#');
+                    }
+                    var interimSig = new StringBuilder();
+                    for (int i = 0; i < list.Count; i++)
+                        if (list[i].interimParts != null)
+                            for (int j = 0; j < list[i].interimParts.Count; j++)
+                                interimSig.Append(list[i].interimParts[j].ts).Append(':').Append(list[i].interimParts[j].text.Length).Append(';');
+                    string sig = list.Count + "|" + (last != null ? (last.id ?? last.ts ?? "") : "") + "|" + liveChars + "|" + stepSum + "|" + liveMsMax / 1000 + "|" + reasonChars + "|" + qn + "|" + (canSteerNow ? "1" : "0") + "|" + qsig.ToString() + "|" + liveSig.ToString() + "|" + imgSig.ToString() + "|" + interimSig.ToString();
                     if (sig == lastSig)
                     {
                         Ui.Invoke(this, delegate { SetQueueState(canSteerNow, qi); ApplyRunning(running); SetStatus(qn > 0 ? ("已排队 " + qn + " 条") : "已连接"); });
@@ -11101,7 +13302,7 @@ namespace HalcyonDesktop
 
         // 发送（对齐 DSH）：运行中且主干支持插话时，按「繁忙时的发送行为」决定 Enter / 发送按钮的投递方式；
         // Ctrl+Enter 用另一种行为；空草稿 + Ctrl+Enter 把全部排队消息插话发送。
-        // 无补丁（canSteer=false）、带图片或空闲时走排队，功能降级不影响其它能力。
+        // 带图片或空闲时走排队，不影响其它能力。
         private void OnSubmit(bool accelerated)
         {
             if (sending) return;
@@ -11384,6 +13585,8 @@ namespace HalcyonDesktop
 
     public class WebPanel : Panel
     {
+        // 页面内 hash 跳转（如「切换使用的会话」→ #bindings）时通知宿主同步侧栏选中态
+        public event Action<string> NavRouteChanged;
         private WebView2 web;
         private bool ready = false;
         private bool loaded = false;
@@ -11469,10 +13672,18 @@ namespace HalcyonDesktop
                     {
                         try
                         {
-                            if (ev2.TryGetWebMessageAsString() != "reauth") return;
-                            Api.Login();
-                            ApplyCookie();
-                            TryConnect(pendingHash ?? "bindings");
+                            string msg = ev2.TryGetWebMessageAsString();
+                            if (msg == "reauth")
+                            {
+                                Api.Login();
+                                ApplyCookie();
+                                TryConnect(pendingHash ?? "bindings");
+                            }
+                            else if (msg != null && msg.StartsWith("nav:") && NavRouteChanged != null)
+                            {
+                                string key = msg.Substring(4);
+                                Ui.Invoke(this, delegate { NavRouteChanged(key); });
+                            }
                         }
                         catch { }
                     };
@@ -12214,6 +14425,13 @@ namespace HalcyonDesktop
             webPage = new WebPanel();
             webPage.Dock = DockStyle.Fill;
             webPage.Visible = false;
+            // 页面内跳转（如「切换使用的会话」→ 使用配置）只同步侧栏选中态，不重复 ShowRoute
+            webPage.NavRouteChanged += delegate(string key)
+            {
+                if (key != "bindings" && key != "models" && key != "logs" && key != "plugins" && key != "persona") return;
+                currentKey = key;
+                if (nav != null) nav.Select(key, false);
+            };
 
             pluginsPage = new PluginsPage();
             pluginsPage.Dock = DockStyle.Fill;
@@ -13565,12 +15783,20 @@ namespace HalcyonDesktop
         private const int WM_MOUSEWHEEL = 0x020A;
         private const int EM_LINESCROLL = 0x00B6;
 
+        // 文本框的小增量累计（一格 120 = 3 行）
+        private readonly Dictionary<IntPtr, double> tbCarry = new Dictionary<IntPtr, double>();
+
         public bool PreFilterMessage(ref Message m)
         {
             if (m.Msg != WM_MOUSEWHEEL) return false;
             int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
             if (delta == 0) return false;
-            Point pt = Control.MousePosition;
+            // WM_MOUSEWHEEL 的 lParam 是屏幕坐标：优先用消息自带的坐标（远程控制软件会把滚轮投递到指定位置），
+            // 坐标为 0 时再退回当前光标位置
+            long lp = m.LParam.ToInt64();
+            int sx = (short)(lp & 0xFFFF);
+            int sy = (short)((lp >> 16) & 0xFFFF);
+            Point pt = (sx != 0 || sy != 0) ? new Point(sx, sy) : Control.MousePosition;
             IntPtr h = WindowFromPoint(pt);
             if (h == IntPtr.Zero) return false;
             Control c = Control.FromHandle(h);
@@ -13581,14 +15807,18 @@ namespace HalcyonDesktop
                 TextBox tb = p as TextBox;
                 if (tb != null)
                 {
-                    int lines = -(delta / 120) * 3;
-                    SendMessage(tb.Handle, EM_LINESCROLL, IntPtr.Zero, (IntPtr)lines);
+                    double acc;
+                    if (!tbCarry.TryGetValue(tb.Handle, out acc)) acc = 0;
+                    acc += delta * 3 / 120.0;
+                    int lines = (int)Math.Truncate(acc);
+                    tbCarry[tb.Handle] = acc - lines;
+                    if (lines != 0) SendMessage(tb.Handle, EM_LINESCROLL, IntPtr.Zero, (IntPtr)(-lines));
                     return true;
                 }
-                ScrollPanel sp = p as ScrollPanel;
-                if (sp != null)
+                IWheelTarget wt = p as IWheelTarget;
+                if (wt != null)
                 {
-                    sp.ScrollBy(-(delta / 120) * 72);
+                    wt.WheelAt(p.PointToClient(pt), delta);
                     return true;
                 }
                 p = p.Parent;
@@ -13750,8 +15980,7 @@ namespace HalcyonDesktop
             string parent = ParentName();
             try { File.AppendAllText(AppDomain.CurrentDomain.BaseDirectory + "halcyon-run.log", DateTime.Now.ToString("HH:mm:ss") + " parent=" + parent + "\n"); } catch { }
             if (parent != "powershell" && parent != "pwsh" && parent != "cmd" && parent != "conhost" &&
-                parent != "windowsterminal" && parent != "code" && parent != "workbuddy" &&
-                parent != "node" && parent != "bun") return false;
+                parent != "windowsterminal" && parent != "code" && parent != "workbuddy") return false;
             try
             {
                 File.WriteAllText(MarkerPath(), DateTime.Now.ToString("O"));
@@ -13764,7 +15993,12 @@ namespace HalcyonDesktop
                     if (a.IndexOf('"') >= 0 || a.IndexOf(' ') >= 0 || a.IndexOf('\t') >= 0) a = "\"" + a.Replace("\"", "") + "\"";
                     extra += " " + a;
                 }
-                System.Diagnostics.Process.Start("explorer.exe", "\"" + Application.ExecutablePath + "\"" + extra);
+                var rpsi = new System.Diagnostics.ProcessStartInfo();
+                rpsi.FileName = Application.ExecutablePath;
+                rpsi.Arguments = extra.Trim();
+                rpsi.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
+                rpsi.UseShellExecute = true;
+                System.Diagnostics.Process.Start(rpsi);
             }
             catch
             {
