@@ -3764,6 +3764,7 @@ namespace HalcyonDesktop
         // 思考正文（Kind==3）自己的可视区滚动：限高后鼠标在正文上滚轮只滚正文，不带动限高组/外层
         private readonly Dictionary<string, int> reasonBodyScroll = new Dictionary<string, int>();
         private readonly Dictionary<string, int> reasonBodyMax = new Dictionary<string, int>();
+        private readonly Dictionary<string, bool> reasonBodyFollow = new Dictionary<string, bool>();
         private double reasonBodyWheelCarry = 0;
         // 运行中组头标题最短保留 150ms（对齐 DSH PROCESS_TITLE_MINIMUM_MS）
         private readonly Dictionary<string, string> liveTitleShown = new Dictionary<string, string>();
@@ -3817,6 +3818,7 @@ namespace HalcyonDesktop
             groupFollow.Clear();
             reasonBodyScroll.Clear();
             reasonBodyMax.Clear();
+            reasonBodyFollow.Clear();
             rowAnim.Clear();
             stepDetailCache.Clear();
             rowAnimPending = false;
@@ -4303,7 +4305,7 @@ namespace HalcyonDesktop
                     int backlog = full - shown;
                     if (backlog > 0 && dtR > 0)
                     {
-                        double rate = RevealRateReasoning + Math.Min(320, backlog * 2.5);
+                        double rate = RevealRateReasoning + Math.Min(800, backlog * 4.0);
                         carry += dtR * rate;
                         int n = (int)carry;
                         if (n > 0)
@@ -4316,6 +4318,23 @@ namespace HalcyonDesktop
                 revealShown[b.Key] = shown;
                 revealCarry[b.Key] = carry;
                 b.RevealChars = shown < full ? shown : -1;
+                // 运行中跟随底部时，正文滚动跟着「已揭示文字」的底部走：
+                // 新字渐出多少，视口才往下走多少，不会按全文高度提前滚走、把刚出现的字顶出可视区
+                if (b.FullH > b.H && b.SelId != null)
+                {
+                    bool follow;
+                    if (reasonBodyFollow.TryGetValue(b.SelId, out follow) && follow)
+                    {
+                        int maxSc = Math.Max(0, b.FullH - b.H);
+                        int ns = Math.Max(0, Math.Min(maxSc, RevealedBodyHeight(b) - b.H));
+                        int cur;
+                        if (!reasonBodyScroll.TryGetValue(b.SelId, out cur) || cur != ns)
+                        {
+                            reasonBodyScroll[b.SelId] = ns;
+                            reasonBodyMax[b.SelId] = maxSc;
+                        }
+                    }
+                }
             }
         }
 
@@ -6193,20 +6212,32 @@ namespace HalcyonDesktop
                 // 正文内部滚动状态（键同 SelId）：运行中自动跟随底部；用户手动滚离底部后保持当前位置
                 string bk = key + "|r";
                 int bodyMax = Math.Max(0, rhFull - rhCap);
+                bool bodyLive = live && P_LiveAutoDetail;
                 if (bodyMax > 0)
                 {
-                    int prevSc, prevMax;
+                    int prevSc;
                     bool had = reasonBodyScroll.TryGetValue(bk, out prevSc);
-                    reasonBodyMax.TryGetValue(bk, out prevMax);
-                    bool follow = had ? (live && prevSc >= prevMax - 6) : live;
-                    int sc = follow ? bodyMax : Math.Max(0, Math.Min(bodyMax, prevSc));
+                    bool prevFollow, hadFollow = reasonBodyFollow.TryGetValue(bk, out prevFollow);
+                    // 运行中默认跟随底部（用户手动滚离后保持）；结算后原来跟随底部的继续到底，手动滚离的保留位置
+                    bool follow = bodyLive ? (hadFollow ? prevFollow : true) : (hadFollow && prevFollow);
+                    int revH = rhFull;
+                    if (bodyLive)
+                    {
+                        int rv;
+                        if (!revealShown.TryGetValue(key, out rv)) rv = 0;
+                        if (rv < rt.Length) revH = RevealedTextHeight(rlines, thinkLineH, rv, rhFull);
+                    }
+                    int followMax = bodyLive ? Math.Max(0, revH - rhShow) : bodyMax;
+                    int sc = follow ? Math.Min(bodyMax, followMax) : Math.Max(0, Math.Min(bodyMax, had ? prevSc : 0));
                     reasonBodyScroll[bk] = sc;
                     reasonBodyMax[bk] = bodyMax;
+                    reasonBodyFollow[bk] = follow;
                 }
                 else
                 {
                     reasonBodyScroll.Remove(bk);
                     reasonBodyMax.Remove(bk);
+                    reasonBodyFollow.Remove(bk);
                 }
                 y += animTotal;
             }
@@ -6215,6 +6246,7 @@ namespace HalcyonDesktop
                 string bk = key + "|r";
                 reasonBodyScroll.Remove(bk);
                 reasonBodyMax.Remove(bk);
+                reasonBodyFollow.Remove(bk);
             }
         }
 
@@ -6727,7 +6759,7 @@ namespace HalcyonDesktop
                         int dd = e.Location.Y < dvp.Top ? -1 : 1;
                         string dbk = db.SelId ?? db.Key;
                         int dcur = ReasonBodyScrollOf(db);
-                        int dmax = Math.Max(0, db.FullH - db.H);
+                        int dmax = db.Live ? ReasonBodyRevealMax(db) : Math.Max(0, db.FullH - db.H);
                         if ((dd < 0 && dcur > 0) || (dd > 0 && dcur < dmax))
                         {
                             int cy = dd < 0 ? dvp.Top : dvp.Bottom - 1;
@@ -6903,7 +6935,7 @@ namespace HalcyonDesktop
             foreach (var d in dead) stepOpen.Remove(d);
             dead.Clear();
             foreach (var kv in reasonBodyScroll) if (kv.Key.Contains(turnKey)) dead.Add(kv.Key);
-            foreach (var d in dead) { reasonBodyScroll.Remove(d); reasonBodyMax.Remove(d); }
+            foreach (var d in dead) { reasonBodyScroll.Remove(d); reasonBodyMax.Remove(d); reasonBodyFollow.Remove(d); }
         }
 
         // 限高组内部滚动（DSH：滚轮在组正文上时滚动组内，到达边缘后交给外层）
@@ -6967,25 +6999,51 @@ namespace HalcyonDesktop
             return false;
         }
 
-        // 流式思考正文已揭示文字对应的竖条高度：按行内已揭示比例平滑增长，
-        // 文字还没冒出来时紫条不会先按整个可视区高度伸到底
-        private int ReasonBodyRevealBarH(Block b)
+        // 按已揭示字符数算文字高度（完整行数 + 当前行已揭示比例 × 行高，再加正文上下留白 12px）
+        private static int RevealedTextHeight(List<TextLine> lines, int lineH, int reveal, int fullH)
         {
-            int lh = b.LineH > 0 ? b.LineH : thinkLineH;
-            int fullBar = Math.Max(4, Math.Min(b.FullH > 0 ? b.FullH : b.H, b.H) - 8);
-            if (b.RevealChars < 0 || b.Lines == null || b.Lines.Count == 0) return fullBar;
-            int reveal = b.RevealChars;
+            if (reveal < 0 || lines == null || lines.Count == 0) return fullH;
             double linePos = 0;
-            for (int i = 0; i < b.Lines.Count; i++)
+            for (int i = 0; i < lines.Count; i++)
             {
-                var ln = b.Lines[i];
+                var ln = lines[i];
                 if (ln.DispLen <= 0) continue;
                 if (reveal <= ln.Start) break;
                 int inLine = reveal - ln.Start;
                 if (inLine >= ln.DispLen) linePos += 1;
                 else { linePos += (double)inLine / ln.DispLen; break; }
             }
-            int h = (int)Math.Round(linePos * lh) + 4;
+            int h = (int)Math.Round(linePos * lineH) + 12;
+            if (h < 0) h = 0;
+            if (h > fullH) h = fullH;
+            return h;
+        }
+
+        private int RevealedBodyHeight(Block b)
+        {
+            if (b == null) return 0;
+            int lh = b.LineH > 0 ? b.LineH : thinkLineH;
+            int fullH = b.FullH > 0 ? b.FullH : b.H;
+            return RevealedTextHeight(b.Lines, lh, b.RevealChars, fullH);
+        }
+
+        // 运行中的思考正文只能滚到已揭示文字的底部，避免把还没渐出的空白区滚进可视区
+        private int ReasonBodyRevealMax(Block b)
+        {
+            if (b == null || b.Kind != 3) return 0;
+            int fullMax = Math.Max(0, b.FullH - b.H);
+            if (!b.Live) return fullMax;
+            int rm = Math.Max(0, RevealedBodyHeight(b) - b.H);
+            return rm < fullMax ? rm : fullMax;
+        }
+
+        // 流式思考正文已揭示文字对应的竖条高度：按行内已揭示比例平滑增长，
+        // 文字还没冒出来时紫条不会先按整个可视区高度伸到底
+        private int ReasonBodyRevealBarH(Block b)
+        {
+            int fullH = b.FullH > 0 ? b.FullH : b.H;
+            int fullBar = Math.Max(4, Math.Min(fullH, b.H) - 8);
+            int h = RevealedBodyHeight(b) - 8;
             if (h < 4) h = 4;
             if (h > fullBar) h = fullBar;
             return h;
@@ -7072,10 +7130,12 @@ namespace HalcyonDesktop
             }
             int bodyPx = WheelUtil.Px(delta, 48, ref reasonBodyWheelCarry);
             if (bodyPx == 0) return true;   // 小增量累计中，先吞掉，避免落到外层滚动
-            int ns = Math.Max(0, Math.Min(maxSc, cur - bodyPx));
+            int lim = b.Live ? ReasonBodyRevealMax(b) : maxSc;
+            int ns = Math.Max(0, Math.Min(lim, cur - bodyPx));
             if (ns == cur) return false;   // 已到顶/底，交给限高组或会话列表滚动
             reasonBodyScroll[bk] = ns;
             reasonBodyMax[bk] = maxSc;
+            reasonBodyFollow[bk] = b.Live && ns >= lim - 6;
             Invalidate();
             return true;
         }
@@ -7202,16 +7262,18 @@ namespace HalcyonDesktop
                     string bk = db.SelId ?? db.Key;
                     int cur = ReasonBodyScrollOf(db);
                     int maxSc = Math.Max(0, db.FullH - db.H);
-                    if ((d < 0 && cur > 0) || (d > 0 && cur < maxSc))
+                    int lim = db.Live ? ReasonBodyRevealMax(db) : maxSc;
+                    if ((d < 0 && cur > 0) || (d > 0 && cur < lim))
                     {
                         double sp = SelEdgeSpeed(p.Y, d > 0 ? vp.Bottom : vp.Top, d);
                         int step = SelTakeStep("b:" + bk, sp, dt);
                         if (step <= 0) return;   // 本帧累计不足 1px，等下一帧，别落到外层
-                        int ns = Math.Max(0, Math.Min(maxSc, cur + d * step));
+                        int ns = Math.Max(0, Math.Min(lim, cur + d * step));
                         if (ns != cur)
                         {
                             reasonBodyScroll[bk] = ns;
                             reasonBodyMax[bk] = maxSc;
+                            reasonBodyFollow[bk] = db.Live && ns >= lim - 6;
                             int cy = p.Y < vp.Top ? vp.Top : (p.Y >= vp.Bottom ? vp.Bottom - 1 : p.Y);
                             FocusBodyAt(db, clip, p.X, cy);
                             Invalidate();
