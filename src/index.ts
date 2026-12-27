@@ -987,6 +987,53 @@ export async function apply(ctx: Context) {
     return { live: liveTxt, ...(ip ? { interim_parts: ip } : {}) };
   };
 
+  // ===== 对话历史窗口（/api/messages?all=1 用）=====
+  // 记忆接口单次最多返回 100 条原始记录（含工具调用、渠道回执），工作模式一轮里这类记录动辄上百条；
+  // 只取最后一页时用户与回复消息会被挤出窗口，桌面端筛掉非对话记录后就成了空白页。
+  // 这里按会话缓存原始记录：每次只重取最后一页与缓存尾部对齐拼接，对话消息不够时再用 beforeId 往前翻页。
+  type HistWindow = { rows: any[]; headDone: boolean; lastId: string };
+  const histWindows = new Map<string, HistWindow>();
+  const HIST_RAW_CAP = 900;        // 单个会话最多保留的原始记录条数
+  const HIST_PAGES_PER_CALL = 6;   // 单次请求最多往前翻几页，避免一次占住主进程太久
+  const isChatRow = (r: any) => !!r && (r.role === 'user' || r.role === 'assistant') && typeof r.text === 'string';
+  const rowIdOf = (r: any) => (r && typeof r.id === 'string' ? r.id : '');
+  const rowKeyOf = (r: any) => rowIdOf(r) || (r && typeof r.ts === 'string' ? r.ts + '|' + String(r.type || '') + '|' + String(r.name || r.role || '') : '');
+  const chatCountOf = (rows: any[]) => { let n = 0; for (const r of rows) if (isChatRow(r)) n++; return n; };
+  const readHistWindow = async (sessionId: string, needMsgs: number): Promise<any[]> => {
+    let win = histWindows.get(sessionId);
+    const tail = (await ctx.memory.readSession(sessionId, 100)) as any[];
+    if (!win) { win = { rows: [], headDone: false, lastId: '' }; histWindows.set(sessionId, win); }
+    if (!tail.length) {
+      win.rows = []; win.lastId = ''; win.headDone = true;
+    } else {
+      const tailLast = rowKeyOf(tail[tail.length - 1]);
+      let overlap = -1;
+      if (win.rows.length && win.lastId) {
+        for (let i = tail.length - 1; i >= 0; i--) if (rowKeyOf(tail[i]) === win.lastId) { overlap = i; break; }
+      }
+      if (overlap >= 0) {
+        if (overlap < tail.length - 1) win.rows = win.rows.concat(tail.slice(overlap + 1));
+        win.lastId = tailLast;
+      } else {
+        // 缓存接不上（首次读取、或中间新增超过一页）：整窗换成最新一页，再按需往前补
+        win.rows = tail.slice(); win.lastId = tailLast; win.headDone = tail.length < 100;
+      }
+    }
+    if (win.rows.length > HIST_RAW_CAP) win.rows = win.rows.slice(-HIST_RAW_CAP);
+    let pages = 0;
+    while (!win.headDone && chatCountOf(win.rows) < needMsgs && win.rows.length < HIST_RAW_CAP && pages < HIST_PAGES_PER_CALL) {
+      const firstId = rowIdOf(win.rows[0]);
+      if (!firstId) { win.headDone = true; break; }
+      let older: any[] = [];
+      try { older = (await ctx.memory.readSession(sessionId, 100, firstId)) as any[]; } catch { older = []; }
+      pages++;
+      if (!older.length) { win.headDone = true; break; }
+      win.rows = older.concat(win.rows);
+      if (older.length < 100) win.headDone = true;
+    }
+    return win.rows;
+  };
+
   const messages = async (url: URL) => {
     const all = url.searchParams.get('all') === '1';
     const limit = Math.min(Number(url.searchParams.get('limit')) || 80, 500);
@@ -1006,12 +1053,13 @@ export async function apply(ctx: Context) {
       const lastSavedMap = new Map<string, any>();
       const chunks = await Promise.all(metas.map(async (m) => {
         try {
-          const evs = await ctx.memory.readSession(m.id, Math.min(limit, 200));
+          const evs = await readHistWindow(m.id, Math.min(limit, 120));
           const d = decorate(m.id, evs as any[], reasons, usedReasons, interims, usedInterim);
           liveStartMap.set(m.id, d.liveStart);
           liveStepsMap.set(m.id, d.liveSteps);
           lastSavedMap.set(m.id, lastAssistantRow(d.rows as any[]));
-          const rowsWithImages = await attachImages(d.rows as any[]);
+          // 只把对话消息交给桌面端：工具记录/渠道回执已在 decorate 里折算进 trace 步骤，不再占时间线窗口
+          const rowsWithImages = await attachImages((d.rows as any[]).filter(isChatRow));
           return rowsWithImages.map((r: any) => ({ ...r, session: m.id, session_title: m.title, platform: m.platform }));
         } catch { return []; }
       }));

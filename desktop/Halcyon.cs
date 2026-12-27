@@ -2476,6 +2476,7 @@ namespace HalcyonDesktop
             _tipTimer.Tick += delegate { _tipTimer.Stop(); _tipShown = _tipText.Length > 0 && _hover; Invalidate(); };
 
             web = new WebView2();
+            try { web.DefaultBackgroundColor = WellColor(); } catch { }
             web.CoreWebView2InitializationCompleted += delegate(object s, CoreWebView2InitializationCompletedEventArgs e)
             {
                 if (!e.IsSuccess) return;
@@ -2518,6 +2519,7 @@ namespace HalcyonDesktop
             HideTip();
             _tipText = "";
             BackColor = Theme.WinBg;
+            try { if (web != null) web.DefaultBackgroundColor = WellColor(); } catch { }
             Invalidate();
             if (webReady && web != null && web.CoreWebView2 != null)
             {
@@ -2571,7 +2573,7 @@ namespace HalcyonDesktop
 
         private static string InputHtml()
         {
-            string bg = Theme.Hex(Theme.InputBg);
+            string bg = Theme.Hex(WellColor());
             string fg = Theme.Hex(Theme.TextPri);
             string ter = Theme.Hex(Theme.TextTer);
             string heat = Theme.IsLight ? "#923b0f" : "#ff8549";
@@ -2901,13 +2903,27 @@ namespace HalcyonDesktop
             using (var b = new SolidBrush(Theme.WinBg)) g.FillRectangle(b, 0, 0, Width, Height);
 
             var fr = FrameRect();
-            using (var p = Ui.RoundRect(fr, CardRadius))
-            using (var b = new SolidBrush(Theme.InputBg))
-                g.FillPath(b, p);
-            bool hot = _focused || _hoverBox || _dragOver;
-            using (var p = Ui.RoundRect(fr, CardRadius))
-            using (var pen = new Pen(hot ? Theme.AccentLine : Theme.InputLine, hot ? 1.4f : 1.1f))
-                g.DrawPath(pen, p);
+            bool focusRing = _focused || _dragOver;
+            if (focusRing)
+            {
+                // 聚焦/拖入时的外圈柔光：先铺一圈强调色半透明底，再盖凹槽本体，露出 3px 光环
+                using (var gp = Ui.RoundRect(Rectangle.Inflate(fr, 3, 3), CardRadius + 3))
+                using (var gb = new SolidBrush(Color.FromArgb(Theme.IsLight ? 38 : 30, Theme.Accent)))
+                    g.FillPath(gb, gp);
+            }
+            DrawInputWell(g, fr);
+            if (focusRing)
+            {
+                using (var p = Ui.RoundRect(fr, CardRadius))
+                using (var pen = new Pen(Theme.AccentLine, 1.5f))
+                    g.DrawPath(pen, p);
+            }
+            else if (_hoverBox)
+            {
+                using (var p = Ui.RoundRect(fr, CardRadius))
+                using (var pen = new Pen(Color.FromArgb(Theme.IsLight ? 150 : 115, Theme.AccentLine), 1f))
+                    g.DrawPath(pen, p);
+            }
 
             DrawReasonPill(g);
             DrawPendingImages(g, fr);
@@ -2986,6 +3002,60 @@ namespace HalcyonDesktop
             }
             TextRenderer.DrawText(g, _tipText, tipFont, r, Theme.AccentInk,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+
+        // 凹槽底色：比页面底色再深一档（浅色主题为浅灰），与内阴影一起构成输入框的「凹槽」区分
+        private static Color WellColor()
+        {
+            return Theme.IsLight ? Ui.Mix(Theme.WinBg, Color.Black, 0.045f) : Ui.Mix(Theme.WinBg, Color.Black, 0.40f);
+        }
+
+        // 手动逐行/逐列绘制透明渐隐：GDI+ LinearGradientBrush 在宽而矮的矩形上末行会出现回绕暗线，这里直接按像素行叠画
+        private static void FillFadeRect(Graphics g, Rectangle r, Color col, bool vertical, bool fromStart)
+        {
+            if (r.Width <= 0 || r.Height <= 0) return;
+            int n = vertical ? r.Height : r.Width;
+            for (int i = 0; i < n; i++)
+            {
+                float t = n <= 1 ? 1f : (float)i / (n - 1);
+                float k = fromStart ? (1f - t) : t;
+                int a = (int)Math.Round(col.A * k);
+                if (a <= 0) continue;
+                using (var b = new SolidBrush(Color.FromArgb(a, col.R, col.G, col.B)))
+                {
+                    if (vertical) g.FillRectangle(b, r.X, r.Y + i, r.Width, 1);
+                    else g.FillRectangle(b, r.X + i, r.Y, 1, r.Height);
+                }
+            }
+        }
+
+        // 自绘凹槽：底色 + 上/左/右内阴影 + 下沿内高光；阴影在文字区（WebView）边界处渐隐到 0，与网页底色无缝衔接
+        private void DrawInputWell(Graphics g, Rectangle fr)
+        {
+            bool light = Theme.IsLight;
+            using (var p = Ui.RoundRect(fr, CardRadius))
+            using (var b = new SolidBrush(WellColor()))
+                g.FillPath(b, p);
+            var st = g.Save();
+            try
+            {
+                using (var clip = Ui.RoundRect(fr, CardRadius)) g.SetClip(clip, CombineMode.Intersect);
+                // 浅色主题底色本身已是浅灰，内阴影只做很轻的一层（太深会显得脏），深色主题保持原强度
+                FillFadeRect(g, new Rectangle(fr.X, fr.Y, fr.Width, TextTop), Color.FromArgb(light ? 16 : 118, 0, 0, 0), true, true);
+                FillFadeRect(g, new Rectangle(fr.X, fr.Y, 14, fr.Height), Color.FromArgb(light ? 9 : 66, 0, 0, 0), false, true);
+                FillFadeRect(g, new Rectangle(fr.Right - 14, fr.Y, 14, fr.Height), Color.FromArgb(light ? 7 : 54, 0, 0, 0), false, false);
+                // 下沿受光：沿圆角底边画一条 1px 内高光（只取底边一段）
+                var st2 = g.Save();
+                try
+                {
+                    g.SetClip(new Rectangle(fr.X, fr.Bottom - 3, fr.Width, 3), CombineMode.Intersect);
+                    using (var hp = Ui.RoundRect(new Rectangle(fr.X, fr.Y - 1, fr.Width, fr.Height), CardRadius))
+                    using (var pen = new Pen(Color.FromArgb(light ? 235 : 26, 255, 255, 255), 1f))
+                        g.DrawPath(pen, hp);
+                }
+                finally { g.Restore(st2); }
+            }
+            finally { g.Restore(st); }
         }
 
         // 推理等级胶囊：自绘（替代原生 select），箭头随弹窗开合旋转
@@ -3661,6 +3731,9 @@ namespace HalcyonDesktop
         private readonly Font emptySub = new Font("Microsoft YaHei UI", 9.5F);
         private List<Evt> events = new List<Evt>();
         private List<Evt> rawEvents = new List<Evt>();
+        // 当前这轮运行的起点（unix ms，由 ChatPage 在观察到新一轮开始时记下；0 表示未知，回退到回合里用户消息的时间）
+        // 新一轮刚开始、用户消息还没落进消息列表时，实时状态行会先挂在上一轮上，靠它避免显示上一轮累计的用时
+        public long RunStartMs = 0;
         private string liveFull = "";
         private int liveShown = 0;
         private List<Block> blocks = new List<Block>();
@@ -7730,9 +7803,13 @@ namespace HalcyonDesktop
                     // 运行中状态行（对齐 DSH RunningStatus）：鲸鱼尾 + 「等待响应中 / 深度求索中，用时 N 秒 ···」
                     string head = string.IsNullOrEmpty(b.StatusHead) ? "深度求索中" : b.StatusHead;
                     string label;
-                    if (b.StartMs > 0)
+                    // 运行起点取「回合里用户消息的时间」与「本轮开始时刻」中较晚的那个：
+                    // 新一轮用户消息还没落进列表时回合起点是上一轮的（旧），取本轮开始时刻立即从 0 计时；
+                    // 队列接续/外部发起的轮次则取本回合用户消息时间，不会沿用上一轮的累计
+                    long runStart = RunStartMs > b.StartMs ? RunStartMs : b.StartMs;
+                    if (runStart > 0)
                     {
-                        long elapsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - b.StartMs;
+                        long elapsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - runStart;
                         label = head + "，用时 " + FmtRunDuration(Math.Max(1000, elapsed)) + " ···";
                     }
                     else label = head;
@@ -12625,6 +12702,11 @@ namespace HalcyonDesktop
         private bool sending = false;
         private bool activeRunning = false;
         private bool canSteer = false;
+        // 当前这轮运行的起点（unix ms，0 表示未知）：
+        // 本地发送用按下发送的时刻；网页端/QQ 等外部发起的用首次观察到的时刻；打开窗口时已在跑的轮次不记（留 0）
+        private long runStartAt = 0;
+        private long pendingSendAt = 0;     // 刚按下发送、还没确认开跑的时刻（排队/插话不算新一轮）
+        private bool runningSynced = false; // 首次拿到运行状态前不把「已在运行」当成新一轮开始
         private List<QueueDock.Row> queueItems = new List<QueueDock.Row>();
         private QueueDock queueDock;
         private string busyEnter = "queue"; // 繁忙时的发送行为：queue 排队发送 / steer 插话发送
@@ -13313,7 +13395,26 @@ namespace HalcyonDesktop
 
         private void ApplyRunning(bool running)
         {
+            if (running && !activeRunning)
+            {
+                if (runningSynced)
+                {
+                    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    runStartAt = pendingSendAt > 0 && now - pendingSendAt < 5000 ? pendingSendAt : now;
+                    if (pendingSendAt > 0 && runStartAt == pendingSendAt) pendingSendAt = 0;
+                }
+            }
+            else if (!running)
+            {
+                runStartAt = 0;
+            }
+            runningSynced = true;
             activeRunning = running;
+            if (chat != null)
+            {
+                chat.RunStartMs = runStartAt;
+                chat.Invalidate();
+            }
             SyncBusy();
         }
 
@@ -13506,6 +13607,8 @@ namespace HalcyonDesktop
                 }
             }
             sending = true;
+            long sendAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            pendingSendAt = sendAt;
             SyncBusy();
             var js = new JavaScriptSerializer();
             var payload = new Dictionary<string, object> { { "text", text } };
@@ -13543,7 +13646,18 @@ namespace HalcyonDesktop
                                 while (echoes.Count > 20) echoes.RemoveAt(0);
                             }
                         }
-                        if (!wasQueued) activeRunning = true;
+                        if (!wasQueued)
+                        {
+                            // 正常开新一轮：本轮起点记成按下发送的时刻（排队/插话不算新一轮，不重置计时）
+                            if (!wasSteered && (runStartAt <= 0 || Math.Abs(runStartAt - sendAt) > 3000)) runStartAt = sendAt;
+                            activeRunning = true;
+                        }
+                        if (pendingSendAt == sendAt) pendingSendAt = 0;
+                        if (chat != null)
+                        {
+                            chat.RunStartMs = runStartAt;
+                            chat.Invalidate();
+                        }
                         SyncBusy();
                         if (wasSteered) SetStatus("已插话发送");
                     });
