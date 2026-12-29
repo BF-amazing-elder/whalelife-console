@@ -4,6 +4,25 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Halcyon</title>
+<script>
+/* Halcyon 桌面端首帧防闪：WebView2 里当前外观由桌面端在导航完成后注入，注入前先隐藏页面，
+   避免先按默认深色外观画一帧再跳回浅色/深色；主题注入（data-theme / data-skin 或 __wlApplyTheme）即显示，4s 兜底 */
+(function(){
+  try {
+    if (!(window.chrome && window.chrome.webview)) return;
+    var r = document.documentElement;
+    r.classList.add('wl-wait-theme');
+    var done = false;
+    var show = function(){ if (done) return; done = true; r.classList.remove('wl-wait-theme'); };
+    window.__wlThemeShown = show;
+    var mo = new MutationObserver(function(){
+      if (r.hasAttribute('data-theme') || r.hasAttribute('data-skin')) { mo.disconnect(); show(); }
+    });
+    mo.observe(r, { attributes: true, attributeFilter: ['data-theme', 'data-skin'] });
+    setTimeout(function(){ mo.disconnect(); show(); }, 4000);
+  } catch (e) {}
+})();
+</script>
 <style>
 :root{
   --bg:#17181b; --side:#1b1d21; --card:#1e2025; --card2:#23262c;
@@ -22,6 +41,7 @@
   --line-hover:#3a3f4a; --thumb:#3a3f4a; --thumb-hover:#59606e;
 }
 *{box-sizing:border-box}
+html.wl-wait-theme,html.wl-wait-theme body{visibility:hidden;background:transparent!important}
 html,body{height:100%}
 html{scrollbar-gutter:stable}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 "Plus Jakarta Sans","Inter","MiSans","HarmonyOS Sans SC","Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Noto Sans SC",system-ui,sans-serif;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;font-variant-numeric:tabular-nums lining-nums;font-feature-settings:"tnum" 1,"lnum" 1}
@@ -162,6 +182,7 @@ label.f,.field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:v
 .klink{color:var(--accent-ink);text-decoration:none}
 .klink:hover{text-decoration:underline}
 .empty{color:var(--dim);font-size:13px;padding:12px 0;line-height:1.6}
+.panel.empty{padding:18px 20px}
 .empty-box{border:1px dashed var(--line);border-radius:12px;padding:32px 24px;text-align:center;color:var(--dim);font-size:13px}
 .empty-box strong{display:block;color:var(--text);font-size:14px;margin-bottom:4px}
 .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:var(--elev2);border:1px solid var(--line-hover);color:var(--text);padding:8px 16px;border-radius:12px;font-size:13px;box-shadow:0 10px 30px rgba(0,0,0,.45);z-index:99}
@@ -299,7 +320,6 @@ pre.pre{white-space:pre-wrap;word-break:break-all;font-family:Consolas,monospace
 .plugin-acts .btn.on:hover{background:var(--soft);border-color:var(--accent)}
 .plugin-acts .btn.danger{background:rgba(239,83,80,.06);border-color:rgba(239,83,80,.26);color:#f47777;transition:border-color .15s,background .15s,color .15s}
 .plugin-acts .btn.danger:hover{background:rgba(239,83,80,.15);border-color:#ef5350;color:#ff8a80}
-.plugin-card.pinned{border-color:color-mix(in srgb,var(--accent) 30%,var(--line))}
 .pg-pin{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--muted);font:inherit;font-size:11.5px;line-height:1;white-space:nowrap;cursor:pointer;flex:0 0 auto;transition:background .16s var(--ease),border-color .16s var(--ease),color .16s var(--ease),transform .18s var(--spring)}
 .pg-pin svg{width:12px;height:12px;flex:0 0 auto;transform-origin:50% 88%;transition:transform .28s var(--spring)}
 .pg-pin:hover{border-color:var(--accent);color:var(--accent);background:var(--soft)}
@@ -2993,10 +3013,11 @@ function mFilterTypes() {
 }
 function mVisible(type) { return (S.cfg.models || []).filter(m => !mIssue(S.cfg, m) && (type === 'all' || m.type === type)); }
 function mProvList() {
-  const all = mVisible('all');
   const cfg = S.cfg;
-  const out = [];
-  all.forEach(m => { if (!out.some(p => p.id === m.provider)) out.push((cfg.providers || []).find(x => x.id === m.provider) || { id: m.provider, name: m.provider, protocol: '', enabled: false }); });
+  // 以主干里保存的服务商连接为准：刚建好、还没加模型的连接也要留在列表里
+  const out = (cfg.providers || []).slice();
+  // 模型引用了但连接已不存在的，保留占位，方便看到并处理
+  mVisible('all').forEach(m => { if (!out.some(p => p.id === m.provider)) out.push({ id: m.provider, name: m.provider, protocol: '', enabled: false }); });
   return out;
 }
 function mEnsure() {
@@ -3572,14 +3593,14 @@ function pgUpdateInlineHtml(u) {
   return '<span class="pg-upd-inline">' + link
     + '<button type="button" class="pg-upd-btn" onclick="A.pgUpdateRuntime(\'' + esc(u.runtimeId) + '\')">更新</button></span>';
 }
-function pgCard(p, kids) {
+function pgCard(p, kids, idx) {
   const grouped = p.console && p.console.groupChildren === true;
   const list = grouped && kids.length
     ? '<details class="plugin-children"' + (S.pgKids[p.id] ? ' open' : '') + ' ontoggle="A.pgKids(\'' + esc(p.id) + '\', this.open)"><summary>' + kids.length + ' 个子插件</summary>'
       + kids.map(c => '<div class="plugin-card child">' + pgHead(c, true) + '<div class="plugin-acts">' + pgActions(c) + '</div></div>').join('') + '</details>'
     : '';
   const pinned = (S.pgPins || []).indexOf(p.id) >= 0;
-  return '<article class="panel plugin-card' + (pinned ? ' pinned' : '') + '">' + pgHead(p) + '<div class="plugin-acts">' + pgActions(p) + '</div>' + list + '</article>';
+  return '<article class="panel plugin-card' + (pinned ? ' pinned' : '') + '" data-pg-i="' + (idx || 0) + '">' + pgHead(p) + '<div class="plugin-acts">' + pgActions(p) + '</div>' + list + '</article>';
 }
 /* 插件设置页的「柔和主题」：只负责网格对齐与表单控件统一，配色交给各插件自带的深色样式（WebView 已固定 prefers-color-scheme: dark） */
 function pgIsLight() {
@@ -3626,6 +3647,9 @@ function pgVarCss() {
     // 关掉按钮过渡：wl-soft-theme 注入时 --accent 从插件原生青绿切到主题色，
     // 若按钮带 transition，visibility:hidden 不冻结过渡时钟，恢复显示瞬间会露出青绿→主题色的过渡帧
     + 'button{transition:none!important}'
+    // 采样期间关闭所有过渡：pgHarmonize 会临时清空 wl-harmony 再采样，若元素带 transition（如 .searchbox），
+    // 清空/写回之间的强制样式计算会让它从映射色→原生色→映射色启动过渡动画，表现为每次点击都闪一下
+    + 'html.wl-sampling,html.wl-sampling *{transition:none!important}'
     + 'button.primary{background:' + acc + '!important;border-color:' + acc + '!important;color:#fff!important;box-shadow:none!important}'
     + 'button.primary:hover{background:' + accH + '!important;border-color:' + accH + '!important;color:#fff!important;box-shadow:none!important}'
     // 悬停统一染色：采样期间（html.wl-sampling）临时关闭，避免 pgHarmonize 把「悬停临时主题色」误当原生色而摘掉按钮的 .wlh 类
@@ -3888,9 +3912,54 @@ function pgHasText(el) {
   for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim()) return true;
   return false;
 }
+/* 向插件 iframe 注入样式：优先用 CSSOM 构造的样式表（adoptedStyleSheets）。
+   插件页若带 CSP style-src 'self'（如鱼塘来信），<style> 元素会被 CSP 拦掉导致注入样式全部失效；
+   构造样式表走 CSSOM，不受 CSP 限制。不支持时退回 <style id=...> 元素。 */
+function wlSheetCss(doc, id) {
+  try {
+    const map = doc.__wlSheetCss;
+    if (map && typeof map[id] === 'string') return map[id];
+    const el = doc.getElementById(id);
+    return el ? (el.textContent || '') : '';
+  } catch (e) { return ''; }
+}
+function wlSheetSet(doc, id, css) {
+  try {
+    const text = css || '';
+    const win = doc.defaultView || window;
+    if (doc.__wlSheetCss && typeof doc.__wlSheetCss[id] === 'string' && doc.__wlSheetCss[id] === text) return true;
+    if (!doc.__wlSheetCss) doc.__wlSheetCss = {};
+    let sh = doc.__wlSheetMap && doc.__wlSheetMap[id];
+    if (!sh && typeof win.CSSStyleSheet === 'function' && 'adoptedStyleSheets' in doc) {
+      try {
+        sh = new win.CSSStyleSheet();
+        doc.adoptedStyleSheets = (doc.adoptedStyleSheets || []).concat([sh]);
+        if (!doc.__wlSheetMap) doc.__wlSheetMap = {};
+        doc.__wlSheetMap[id] = sh;
+      } catch (e) { sh = null; }
+    }
+    if (sh) {
+      try { sh.replaceSync(text); } catch (e) { return false; }
+      doc.__wlSheetCss[id] = text;
+      return true;
+    }
+    let el = doc.getElementById(id);
+    if (!el) {
+      if (!doc.head) return false;
+      el = doc.createElement('style');
+      el.id = id;
+      doc.head.appendChild(el);
+    }
+    if (el.textContent !== text) el.textContent = text;
+    doc.__wlSheetCss[id] = text;
+    return true;
+  } catch (e) { return false; }
+}
 function pgHarmonize(doc) {
   try {
+    if (!doc || !doc.body) return;
     pgSyncAccent();
+    pgCselStyle(doc);
     const lightNow = pgIsLight();
     const skinNow = document.documentElement.getAttribute('data-skin') || '';
     const accNow = PG_ACC.solid + '|' + PG_ACC.solidHover + '|' + PG_ACC.ink + '|' + PG_ACC.soft + '|' + PG_ACC.softLine;
@@ -3898,8 +3967,7 @@ function pgHarmonize(doc) {
       doc.__wlLight = lightNow;
       doc.__wlSkin = skinNow;
       doc.__wlAcc = accNow;
-      const st0 = doc.getElementById('wl-soft-theme');
-      if (st0) st0.textContent = pgThemeCss();
+      wlSheetSet(doc, 'wl-soft-theme', pgThemeCss());
       const all0 = doc.body ? doc.body.querySelectorAll('*') : [];
       for (let k = 0; k < all0.length; k++) {
         const e0 = all0[k];
@@ -3907,12 +3975,14 @@ function pgHarmonize(doc) {
         if (e0.__wlB) delete e0.__wlB;
       }
     }
-    let style = doc.getElementById('wl-harmony');
-    if (!style) { style = doc.createElement('style'); style.id = 'wl-harmony'; doc.head.appendChild(style); }
+    const rootEl = doc.documentElement;
+    // 采样期间挂 wl-sampling：临时关闭 pgVarCss 的悬停染色规则，并禁用所有元素过渡（见 pgVarCss），
+    // 避免采样时清空/写回 wl-harmony 触发带 transition 的元素（如 .searchbox）播放颜色过渡动画
+    rootEl.classList.add('wl-sampling');
     // 关键：采样前先禁用上一轮的覆盖样式，让 getComputedStyle 读到插件原生色，
     // 否则会把「自己映射后的中性色」当成原生色再算一遍→映射结果为空→摘掉 .wlh→回退原生青绿，反复横跳
-    const prevCss = style.textContent;
-    if (prevCss) style.textContent = '';
+    const prevCss = wlSheetCss(doc, 'wl-harmony');
+    if (prevCss) wlSheetSet(doc, 'wl-harmony', '');
     const win = doc.defaultView || window;
     const map = {};
     let css = '';
@@ -3939,8 +4009,6 @@ function pgHarmonize(doc) {
     const els = doc.body.querySelectorAll('*');
     // 采样期间临时关闭 pgVarCss 的悬停染色规则：鼠标停在按钮上时（如刚点过「连接所选 QQ」「保存设置」），
     // 该规则会把按钮临时染成主题色，若照此采样会被误判为「已是主题色」而摘掉 .wlh 类，移开鼠标后回退成插件原生青绿。
-    const rootEl = doc.documentElement;
-    rootEl.classList.add('wl-sampling');
     // 增量幂等：只对目标类变化的元素改 class，静止元素完全不动，避免 transition 摘加闪烁
     try {
     for (let i = 0; i < els.length; i++) {
@@ -4001,9 +4069,14 @@ function pgHarmonize(doc) {
       el.classList.add(cls);
       el.__wlh = cls;
     }
-    } finally { rootEl.classList.remove('wl-sampling'); }
-    // 采样前清空过样式表，这里必须写回（同步块内完成，不产生原生色绘制帧）
-    if (style.__wlCss !== css || prevCss) { style.textContent = css; style.__wlCss = css; }
+      // 采样前清空过样式表，必须在移除 wl-sampling 之前写回，并强制结算一次样式：
+      // 让「原生色→映射色」的最终值在过渡禁用状态下落定，移除 wl-sampling 后值不再变化，就不会启动过渡动画
+      if (wlSheetCss(doc, 'wl-harmony') !== css) wlSheetSet(doc, 'wl-harmony', css);
+    } finally {
+      if (!wlSheetCss(doc, 'wl-harmony') && prevCss) wlSheetSet(doc, 'wl-harmony', prevCss);
+      try { doc.body.getBoundingClientRect(); } catch (_) {}
+      rootEl.classList.remove('wl-sampling');
+    }
   } catch (e) { try { (doc.defaultView || window).__wlErr = String(e && e.message || e); } catch (_) {} }
 }
 /* ============ iframe 内自定义下拉框：作用域隔离，只监听 childList，避免与 pgHarmonize observer 互搏 ============ */
@@ -4013,7 +4086,20 @@ function pgIsCsel(n) {
     (n.closest && n.closest('.csel, .csel-menu'))
   ));
 }
+/* iframe 内自定义下拉框的独立样式表：不依赖 wl-soft-theme 是否还在或是否完整。
+   pgCselInit / pgHarmonize 都会确保它存在且为最新；否则一旦 wl-soft-theme 丢失或少了 csel 规则，
+   原生 select 和 .csel-btn 会同时露出（重影）。 */
+function pgCselStyle(doc) {
+  try {
+    if (!doc || !doc.head) return;
+    pgSyncAccent();
+    // wl-soft-theme 若丢了/被清空/缺 csel 规则，顺手补回整块主题（幂等）
+    if (wlSheetCss(doc, 'wl-soft-theme').indexOf('.csel-native') < 0) wlSheetSet(doc, 'wl-soft-theme', pgThemeCss());
+    wlSheetSet(doc, 'wl-csel-theme', pgCselCss() + pgVarCss());
+  } catch (e) {}
+}
 function pgCselInit(doc) {
+  pgCselStyle(doc);
   const win = doc.defaultView || window;
   if (doc.__pgCsel) return;
   doc.__pgCsel = { open: null };
@@ -4146,6 +4232,8 @@ function pgCselInit(doc) {
       sel.parentNode.insertBefore(wrap, sel);
       wrap.appendChild(sel);
       sel.classList.add('csel-native');
+      // 双保险：即使 csel 样式表缺失，原生 select 也不会和自定义按钮同时显示
+      try { sel.style.setProperty('display', 'none', 'important'); } catch (e) {}
       sel.tabIndex = -1;
       const btn = doc.createElement('button');
       btn.type = 'button';
@@ -4186,21 +4274,52 @@ A.pgFit = function (frame) {
   try {
     const doc = frame.contentDocument;
     if (!doc || !doc.body) return;
-    const h = Math.max(doc.documentElement.scrollHeight, doc.body.scrollHeight);
-    const want = Math.max(420, h + 2) + 'px';
-    // 仅在高度确实变化时写入：避免每次 refresh 都压到 8px 再撑回，造成整页闪烁
-    if (frame.style.height !== want) frame.style.height = want;
+    const rect = frame.getBoundingClientRect();
+    const cur = Math.round(rect.height) || 0;
+    const viewH = doc.documentElement.clientHeight || cur;
+    const sh = Math.max(doc.documentElement.scrollHeight, doc.body.scrollHeight);
+    // 可用高度：iframe 在文档中的位置到控制台窗口底部，留出 .pg-detail 底部内边距（40px）。
+    // 插件设置页多为 100vh 应用布局（如鱼塘来信 .app{height:100vh}，内容在内部自己滚动），
+    // 其内容高度永远等于 iframe 高度，不会被 scrollHeight 撑开；让 iframe 直接占满剩余视口高度，
+    // 否则会停在 min-height:420px，页面显示不全、下方还留一大块空白。
+    const winH = window.innerHeight || document.documentElement.clientHeight || 0;
+    const docTop = rect.top + (window.scrollY || 0);
+    const avail = Math.max(420, Math.round(winH - docTop - 40));
+    // 量 body 真实内容高度（临时去掉 min-height:100%，否则会被 iframe 视口高度撑满）
+    const b = doc.body;
+    const oldVal = b.style.getPropertyValue('min-height');
+    const oldPri = b.style.getPropertyPriority('min-height');
+    let bodyH = 0;
+    try {
+      b.style.setProperty('min-height', '0', 'important');
+      bodyH = Math.ceil(b.getBoundingClientRect().height);
+    } finally {
+      if (oldVal) b.style.setProperty('min-height', oldVal, oldPri);
+      else b.style.removeProperty('min-height');
+    }
+    let want;
+    if (bodyH <= cur - 2) {
+      // 普通文档流、内容比当前 iframe 矮：按可用高度铺满，避免 iframe 下方留大片空白
+      want = Math.max(avail, bodyH + 2);
+    } else if (sh - viewH > 1) {
+      // 内容超出 iframe 视口：按内容高度撑开，由外层控制台页面滚动
+      want = Math.max(avail, sh + 2);
+    } else {
+      // 100vh 应用布局或内容正好铺满视口：直接占满可用高度
+      want = avail;
+    }
+    const w = Math.max(420, want) + 'px';
+    // 仅在高度确实变化时写入，避免反复触发 iframe 重排
+    if (frame.style.height !== w) frame.style.height = w;
   } catch (e) {}
 };
 A.pgFrame = function (frame) {
   try {
     const doc = frame.contentDocument;
     if (!doc || !doc.head) return;
-    if (!doc.getElementById('wl-soft-theme')) {
-      const st = doc.createElement('style');
-      st.id = 'wl-soft-theme';
-      st.textContent = pgThemeCss();
-      doc.head.appendChild(st);
+    if (!doc.__wlSoftReady) {
+      wlSheetSet(doc, 'wl-soft-theme', pgThemeCss());
+      doc.__wlSoftReady = true;
       // 注入iframe自定义下拉框（作用域隔离，只监听childList）
       pgCselInit(doc);
       // iframe 内部 location.reload() 前先隐藏，避免新文档首帧露出插件原生配色
@@ -4212,14 +4331,16 @@ A.pgFrame = function (frame) {
         }
       } catch (e) {}
       let timer = null;
+      const refreshNow = function () {
+        clearTimeout(timer);
+        if (frame.__wlObs) frame.__wlObs.disconnect();
+        pgHarmonize(doc);
+        A.pgFit(frame);
+        if (frame.__wlObs) frame.__wlObs.observe(doc.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'open', 'hidden'] });
+      };
       const refresh = function () {
         clearTimeout(timer);
-        timer = setTimeout(function () {
-          if (frame.__wlObs) frame.__wlObs.disconnect();
-          pgHarmonize(doc);
-          A.pgFit(frame);
-          if (frame.__wlObs) frame.__wlObs.observe(doc.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'open', 'hidden'] });
-        }, 60);
+        timer = setTimeout(refreshNow, 60);
       };
       try {
         frame.__wlObs = new MutationObserver(function (muts) {
@@ -4240,7 +4361,9 @@ A.pgFrame = function (frame) {
               const sub = t.querySelectorAll ? t.querySelectorAll('*') : [];
               for (let j = 0; j < sub.length; j++) if (sub[j].__wlB) delete sub[j].__wlB;
             }
-            refresh(); return;
+            // DOM 变动（插件重建卡片/切标签等）在微任务里立即重算并补上 .wlh，赶在浏览器绘制之前，
+            // 否则新节点会先按插件原生色画出来，60ms 后再被映射成中性色，表现为卡片背景闪一下
+            refreshNow(); return;
           }
         });
         frame.__wlObs.observe(doc.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'open', 'hidden'] });
@@ -4259,13 +4382,14 @@ A.pgFrame = function (frame) {
 };
 window.__wlApplyTheme = function () {
   try {
+    if (window.__wlThemeShown) window.__wlThemeShown();
     const frames = document.querySelectorAll('.plugin-frame');
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
       let doc = null;
       try { doc = f.contentDocument; } catch (e) { doc = null; }
       if (!doc || !doc.body) continue;
-      if (!doc.getElementById('wl-soft-theme')) { A.pgFrame(f); continue; }
+      if (!doc.__wlSoftReady && !doc.getElementById('wl-soft-theme')) { A.pgFrame(f); continue; }
       pgHarmonize(doc);
       A.pgFit(f);
     }
@@ -4635,22 +4759,36 @@ A.pgToOpen = async function () {
   if (btn) btn.disabled = false;
 };
 
-/* 两列瀑布流排版：按置顶顺序依次放入当前较矮的一列，避免等高行在短卡片下方留下大段空白 */
+/* 两列瀑布流排版：按置顶顺序依次放入当前较矮的一列，避免等高行在短卡片下方留下大段空白
+   只移动列归属/顺序确实变化的卡片，不整列 innerHTML 清空重建，避免闪烁与滚动位置跳动 */
 function pgLayoutGrid() {
   const grid = document.getElementById('plugin-grid'); if (!grid) return;
   const cols = grid.querySelectorAll(':scope > .plugin-col');
   if (cols.length < 2) return;
-  const cards = Array.from(grid.querySelectorAll(':scope > .plugin-col > .plugin-card'));
+  const cards = Array.from(grid.querySelectorAll(':scope > .plugin-col > .plugin-card'))
+    .sort((a, b) => (Number(a.getAttribute('data-pg-i')) || 0) - (Number(b.getAttribute('data-pg-i')) || 0));
   if (!cards.length) return;
-  cols[0].innerHTML = ''; cols[1].innerHTML = '';
-  if (window.matchMedia('(max-width:900px)').matches) { cards.forEach(c => cols[0].appendChild(c)); return; }
-  let h0 = 0, h1 = 0;
-  cards.forEach(c => {
-    const left = h0 <= h1;
-    (left ? cols[0] : cols[1]).appendChild(c);
-    const h = c.getBoundingClientRect().height + 16;
-    if (left) h0 += h; else h1 += h;
-  });
+  const target = [[], []];
+  if (window.matchMedia('(max-width:900px)').matches) {
+    target[0] = cards;
+  } else {
+    let h0 = 0, h1 = 0;
+    cards.forEach(c => {
+      const left = h0 <= h1;
+      target[left ? 0 : 1].push(c);
+      const h = c.getBoundingClientRect().height + 16;
+      if (left) h0 += h; else h1 += h;
+    });
+  }
+  for (let k = 0; k < 2; k++) {
+    const col = cols[k], list = target[k];
+    let cur = col.firstElementChild;
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      if (c !== cur) col.insertBefore(c, cur || null);
+      else cur = cur.nextElementSibling;
+    }
+  }
 }
 let pgGridRaf = 0;
 function pgLayoutGridSoon() {
@@ -4678,7 +4816,7 @@ function pluginsHtml() {
   const t = pgTree();
   const all = pgAll();
   const running = all.filter(p => p.status === 'active').length;
-  const cards = t.roots.map(p => pgCard(p, t.kidsOf(p.id))).join('') || '<div class="panel empty">还没有安装扩展插件。</div>';
+  const cards = t.roots.map((p, i) => pgCard(p, t.kidsOf(p.id), i)).join('') || '<div class="panel empty">还没有安装扩展插件。</div>';
   queueMicrotask(pgLayoutGrid);
   return '<div class="page"><div class="page-head"><div><h1>插件管理</h1><p>共 ' + all.length + ' 个扩展插件，' + running + ' 个运行中。</p></div>'
     + '<div class="actions">' + pgHibBtnHtml() + pgToBtnHtml() + '<button class="btn small" onclick="A.pgRefresh()">刷新</button>'
@@ -4702,7 +4840,8 @@ async function renderPlugins() {
   } catch (e) { app.innerHTML = errHtml(e); }
 }
 A.pgRefresh = function () { renderPlugins(); };
-A.pgKids = function (id, open) { if (open) S.pgKids[id] = 1; else delete S.pgKids[id]; pgLayoutGridSoon(); };
+// 展开/折叠子插件只记状态，由 <details> 原地展开；不重新分配两列瀑布流，否则卡片会跨列换位导致页面闪烁跳转
+A.pgKids = function (id, open) { if (open) S.pgKids[id] = 1; else delete S.pgKids[id]; };
 A.pgPin = function (id) {
   if (!id) return;
   const pins = (S.pgPins || []).slice();

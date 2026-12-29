@@ -21,8 +21,8 @@ namespace HalcyonDesktop
         // 外观偏好：light 浅色（默认）/ default 深蓝灰 / dark 深色 / system 跟随系统
         public static string Preference = "light";
         public static string Current = "light"; // 实际生效：light / default / dark
-        // 强调色偏好：blue 蓝（默认）/ purple 紫 / cyan 青 / pink 粉 / gray 灰
-        // 只改“亮起来”的强调色及随强调色染色的表面，不改界面明暗底子
+        // 强调色偏好：blue 蓝色（默认）/ cyan 青色 / pink 粉色 / gpt 雾紫 / claude 暖橙 / gemini 鸢紫 / deepseek 藏蓝
+        // 只改“亮起来”的强调色及随强调色染色的表面，不改界面明暗底子；一律用原值加透明度
         public static string AccentPreference = "blue";
         public static event Action Changed;
 
@@ -102,7 +102,7 @@ namespace HalcyonDesktop
 
         public static bool IsAccentId(string s)
         {
-            return s == "blue" || s == "purple" || s == "cyan" || s == "pink" || s == "gray";
+            return s == "blue" || s == "gpt" || s == "claude" || s == "gemini" || s == "deepseek" || s == "cyan" || s == "pink";
         }
 
         public static string LoadAccentPreference()
@@ -139,17 +139,33 @@ namespace HalcyonDesktop
             catch { }
         }
 
-        // 设置面板里各档强调色的预览色点（与当前外观无关，取主色）
-        public static Color AccentSwatch(string id)
+        // 各档强调色的原值（唯一的颜色来源；其余档位全靠透明度拉开层次，不再另算变体色）
+        public static Color AccentBase(string id)
         {
             switch (id)
             {
-                case "purple": return C(146, 102, 255);
-                case "cyan": return C(14, 143, 160);
-                case "pink": return C(214, 86, 142);
-                case "gray": return C(112, 120, 134);
-                default: return C(77, 107, 254);
+                case "gpt": return C(211, 203, 226);      // #D3CBE2 淡紫
+                case "claude": return C(226, 135, 88);    // #E28758 橙色
+                case "gemini": return C(191, 158, 243);   // #BF9EF3 紫色
+                case "deepseek": return C(68, 80, 130);   // #445082 藏蓝
+                case "cyan": return C(14, 143, 160);      // #0E8FA0 青色
+                case "pink": return C(214, 86, 142);      // #D6568E 粉色
+                default: return C(77, 107, 254);          // #4D6BFE 蓝色
             }
+        }
+
+        public static Color WithAlphaPub(Color c, float k) { return WithAlpha(c, k); }
+
+        private static Color WithAlpha(Color c, float k)
+        {
+            int al = (int)Math.Round(255 * Math.Max(0f, Math.Min(1f, k)));
+            return Color.FromArgb(al, c.R, c.G, c.B);
+        }
+
+        // 设置面板里各档强调色的预览色点（与当前外观无关，取主色）
+        public static Color AccentSwatch(string id)
+        {
+            return AccentBase(id);
         }
 
         // Windows 应用浅色模式（设置 → 个性化 → 颜色 → 选择默认应用模式）
@@ -208,80 +224,25 @@ namespace HalcyonDesktop
         }
 
         // 在三套外观的底子上叠加强调色：只改强调色本身与随强调色染色的表面（选中态、气泡等），
-        // 文字明暗、背景层级、边框灰阶全部沿用原外观。默认蓝直接沿用各外观原有配色。
+        // 文字明暗、背景层级、边框灰阶全部沿用原外观。强调色一律用原值加透明度，深浅主题各一套档位。
         private static void ApplyAccentScheme(string id)
         {
-            if (id == "blue" || !IsAccentId(id)) return;
+            if (!IsAccentId(id)) return;
             bool light = Current == "light";
-            Color a, hover, down, ink, line;
-            switch (id)
-            {
-                case "purple":
-                    a = C(146, 102, 255);
-                    hover = light ? C(124, 80, 232) : C(166, 128, 255);
-                    down = light ? C(112, 70, 214) : C(120, 78, 226);
-                    ink = light ? C(104, 66, 212) : C(206, 190, 255);
-                    line = light ? C(164, 148, 245) : C(104, 80, 200);
-                    break;
-                case "cyan":
-                    a = C(14, 143, 160);
-                    hover = light ? C(8, 124, 140) : C(30, 164, 182);
-                    down = light ? C(6, 110, 124) : C(10, 120, 136);
-                    ink = light ? C(12, 114, 130) : C(146, 226, 234);
-                    line = light ? C(118, 194, 208) : C(44, 124, 140);
-                    break;
-                case "pink":
-                    a = C(214, 86, 142);
-                    hover = light ? C(190, 66, 122) : C(234, 110, 166);
-                    down = light ? C(170, 56, 106) : C(186, 64, 118);
-                    ink = light ? C(172, 50, 106) : C(255, 174, 210);
-                    line = light ? C(238, 156, 192) : C(152, 66, 104);
-                    break;
-                case "gray":
-                    a = C(112, 120, 134);
-                    hover = light ? C(94, 102, 116) : C(134, 142, 156);
-                    down = light ? C(82, 90, 104) : C(92, 100, 114);
-                    ink = light ? C(72, 80, 94) : C(190, 196, 208);
-                    line = light ? C(172, 178, 190) : C(80, 86, 98);
-                    break;
-                default:
-                    return;
-            }
+            Color a = AccentBase(id);
             Accent = a;
-            AccentHover = hover;
-            AccentDown = down;
-            AccentInk = ink;
-            AccentLine = line;
-            AccentSoft = Color.FromArgb(light ? 70 : 92, a);
+            AccentHover = WithAlpha(a, light ? 0.88f : 0.92f);
+            AccentDown = WithAlpha(a, light ? 0.76f : 0.84f);
+            AccentInk = a;
+            AccentLine = WithAlpha(a, light ? 0.42f : 0.50f);
+            AccentSoft = WithAlpha(a, light ? 0.27f : 0.34f);
             OnAccent = Color.White;
-            if (light)
-            {
-                Color w = Color.White;
-                SideSel = Ui.Mix(w, a, 0.12f);
-                SideSelLine = Ui.Mix(w, a, 0.32f);
-                UserBubble = Ui.Mix(w, a, 0.12f);
-                UserBubbleLine = Ui.Mix(w, a, 0.27f);
-                MenuSelBg = Ui.Mix(w, a, 0.12f);
-                BtnBusyBg = Ui.Mix(Ui.Mix(a, C(128, 128, 128), 0.30f), w, 0.18f);
-            }
-            else if (Current == "dark")
-            {
-                SideSel = Ui.Mix(SideBg, a, 0.15f);
-                SideSelLine = Ui.Mix(SideBg, a, 0.38f);
-                UserBubble = Ui.Mix(SideBg, a, 0.10f);
-                UserBubbleLine = Ui.Mix(SideBg, a, 0.26f);
-                MenuSelBg = Ui.Mix(SideBg, a, 0.17f);
-                BtnBusyBg = Ui.Mix(WinBg, a, 0.68f);
-            }
-            else
-            {
-                SideSel = Ui.Mix(SideBg, a, 0.17f);
-                SideSelLine = Ui.Mix(SideBg, a, 0.42f);
-                UserBubble = Ui.Mix(SideBg, a, 0.21f);
-                UserBubbleLine = Ui.Mix(SideBg, a, 0.40f);
-                MenuSelBg = Ui.Mix(SideBg, a, 0.20f);
-                BtnBusyBg = Ui.Mix(WinBg, a, 0.70f);
-            }
+            SideSel = WithAlpha(a, light ? 0.12f : 0.17f);
+            SideSelLine = WithAlpha(a, light ? 0.32f : 0.42f);
+            UserBubble = WithAlpha(a, light ? 0.12f : 0.15f);
+            UserBubbleLine = WithAlpha(a, light ? 0.27f : 0.30f);
+            MenuSelBg = WithAlpha(a, light ? 0.12f : 0.20f);
+            BtnBusyBg = WithAlpha(a, light ? 0.55f : 0.62f);
         }
 
         private static Color C(int r, int g, int b) { return Color.FromArgb(r, g, b); }
@@ -367,6 +328,13 @@ namespace HalcyonDesktop
         {
             return "#" + c.R.ToString("x2") + c.G.ToString("x2") + c.B.ToString("x2");
         }
+
+        // 带透明度的 rgba()，给页面注入半透明的强调色档位用
+        public static string Rgba(Color c)
+        {
+            string al = (c.A / 255f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+            return "rgba(" + c.R + "," + c.G + "," + c.B + "," + al + ")";
+        }
     }
 
     // 品牌标记：brand/ 里的 PNG（由 brand/make-logo.cs 生成）
@@ -386,7 +354,7 @@ namespace HalcyonDesktop
             if (_cache.TryGetValue(key, out b)) return b;
             int pick = PickSize(size);
             Bitmap src = LoadScheme(scheme, pick);
-            if (src == null && scheme != "blue")
+            if (src == null)
             {
                 var baseBlue = LoadScheme("blue", pick);
                 if (baseBlue != null) src = Recolor(baseBlue, scheme);
@@ -419,10 +387,12 @@ namespace HalcyonDesktop
         private static Bitmap Recolor(Bitmap src, string scheme)
         {
             float delta = 0f, satScale = 1f;
-            if (scheme == "purple") delta = 36f;
+            if (scheme == "deepseek") { delta = -4f; satScale = 0.30f; }
+            else if (scheme == "claude") { delta = 150f; satScale = 0.72f; }
+            else if (scheme == "gemini") { delta = 33f; satScale = 0.80f; }
+            else if (scheme == "gpt") { delta = 40f; satScale = 0.34f; }
             else if (scheme == "cyan") delta = -34f;
             else if (scheme == "pink") delta = 108f;
-            else if (scheme == "gray") satScale = 0.12f;
             else return new Bitmap(src);
             int w = src.Width, h = src.Height;
             var dst = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -649,6 +619,8 @@ namespace HalcyonDesktop
         public LiveStatus liveStatus;        // 仅 __live 事件带：当前阶段与动态文案
         public string replyTs;               // 正文开始流出的时间（reply_ts）：回复原子的排序键，实时态与落盘后共用，位置不跳
         public List<ReasonPart> interimParts;  // 工具调用前流出过的正文段（interim_parts：text + 首 chunk ts），独立显示在对应工具步骤之前
+        public bool interrupted;             // 被中断（停止生成/出错）的轮次：主干不落盘，插件补的进度事件带此标记
+        public string interruptReason;       // 中断原因（aborted 或错误信息）
     }
 
     public class ReasonPart
@@ -3853,6 +3825,9 @@ namespace HalcyonDesktop
         private readonly Dictionary<string, int> revealShown = new Dictionary<string, int>();
         private readonly Dictionary<string, long> revealLastAt = new Dictionary<string, long>();
         private readonly Dictionary<string, double> revealCarry = new Dictionary<string, double>();
+        // 运行中「已揭示高度」的高水位：流式块间隔不均时 revealShown 会暂时落后于变长后的正文，
+        // 让高度/滚动回缩就会表现为思考过程反复上下跳动，这里保证运行中只上不下
+        private readonly Dictionary<string, int> reasonRevealPeak = new Dictionary<string, int>();
         private readonly HashSet<string> liveReasonKeys = new HashSet<string>();
         private long liveRevealLastAt = 0;
         private double liveRevealCarry = 0;
@@ -3874,6 +3849,13 @@ namespace HalcyonDesktop
         private readonly Dictionary<string, StepRowLayout> stepDetailCache = new Dictionary<string, StepRowLayout>();
         private readonly HashSet<string> stepCacheSeen = new HashSet<string>();
         private bool rowAnimPending = false;
+        // 增量重排缓存：流式输出时只重排最后一轮，前面已排好的轮次直接复用（避免每帧重排整段对话）
+        private bool incValid = false;
+        private int incTailBlockStart = -1;   // 上一帧最后一轮在 blocks 中的起始下标
+        private int incTailClipStart = -1;    // 上一帧最后一轮开始前 groupClips 的数量
+        private int incTailY = -1;            // 上一帧最后一轮开始时的 y
+        private string incPrefixSig = "";     // 上一帧「最后一轮之前」的签名（事件 + 影响布局的视图状态）
+        private int lastClientH = 0;          // 上次布局时的聊天区高度：OnResize 用它判断高度变化前是否在底部
 
         public void SetPresentation(string view, string timing, string folded)
         {
@@ -3892,10 +3874,11 @@ namespace HalcyonDesktop
             reasonBodyScroll.Clear();
             reasonBodyMax.Clear();
             reasonBodyFollow.Clear();
+            reasonRevealPeak.Clear();
             rowAnim.Clear();
             stepDetailCache.Clear();
             rowAnimPending = false;
-            Recalc();
+            RecalcAll();
             ApplyAnchor(anchor);
             Invalidate();
         }
@@ -4050,7 +4033,7 @@ namespace HalcyonDesktop
                 if (groupAnimPending || rowAnimPending)
                 {
                     bool stickAnim = AtBottom();
-                    Recalc();
+                    RecalcAll();
                     if (stickAnim) ScrollToBottom();
                 }
                 if (!AnyLive() && copyAnimKey == null && copyFadeKey == null && !hoverFading && !groupAnimPending && !rowAnimPending && liveShown >= liveFull.Length && !selDragging) animTimer.Stop();
@@ -4080,7 +4063,7 @@ namespace HalcyonDesktop
             if (DshMode == dsh) return;
             var anchor = CaptureAnchor();
             DshMode = dsh;
-            Recalc();
+            RecalcAll();
             ApplyAnchor(anchor);
             Invalidate();
         }
@@ -4100,7 +4083,7 @@ namespace HalcyonDesktop
             dshAiLineH = TextLayouter.LineHeight(null, dshAiFont);
             if (old != null) { try { old.Dispose(); } catch { } }
             if (oldDsh != null) { try { oldDsh.Dispose(); } catch { } }
-            Recalc();
+            RecalcAll();
             Invalidate();
         }
 
@@ -4215,7 +4198,7 @@ namespace HalcyonDesktop
             if (ActivePersonaId == id && ActivePersonaName == name) return;
             ActivePersonaId = id;
             ActivePersonaName = name;
-            Recalc();
+            RecalcAll();
             Invalidate();
         }
 
@@ -4398,14 +4381,15 @@ namespace HalcyonDesktop
                     bool follow;
                     if (reasonBodyFollow.TryGetValue(b.SelId, out follow) && follow)
                     {
-                        int maxSc = Math.Max(0, b.FullH - b.H);
-                        int ns = Math.Max(0, Math.Min(maxSc, RevealedBodyHeight(b) - b.H));
-                        int cur;
-                        if (!reasonBodyScroll.TryGetValue(b.SelId, out cur) || cur != ns)
-                        {
-                            reasonBodyScroll[b.SelId] = ns;
-                            reasonBodyMax[b.SelId] = maxSc;
-                        }
+                    int maxSc = Math.Max(0, b.FullH - b.H);
+                    int cur;
+                    if (!reasonBodyScroll.TryGetValue(b.SelId, out cur)) cur = 0;
+                    int ns = Math.Max(cur, Math.Min(maxSc, RevealedBodyHeightOf(b) - b.H));
+                    if (cur != ns)
+                    {
+                        reasonBodyScroll[b.SelId] = ns;
+                        reasonBodyMax[b.SelId] = maxSc;
+                    }
                     }
                 }
             }
@@ -4421,6 +4405,7 @@ namespace HalcyonDesktop
                 revealShown.Remove(k);
                 revealLastAt.Remove(k);
                 revealCarry.Remove(k);
+                reasonRevealPeak.Remove(k + "|r");
             }
         }
 
@@ -4432,6 +4417,15 @@ namespace HalcyonDesktop
             if (!groupAnimTo.TryGetValue(key, out to) || to != targetH)
             {
                 if (!groupAnimCur.TryGetValue(key, out cur)) cur = targetH;
+                if (targetH > cur && cur > 0)
+                {
+                    // 已展开的组内容继续变高（流式追加）：直接跟随，不做逐帧过渡，避免流式期间每帧整段重排
+                    groupAnimFrom[key] = targetH;
+                    groupAnimTo[key] = targetH;
+                    groupAnimCur[key] = targetH;
+                    groupAnimStart[key] = 0;
+                    return targetH;
+                }
                 groupAnimFrom[key] = cur;
                 groupAnimTo[key] = targetH;
                 groupAnimCur[key] = cur;
@@ -5374,6 +5368,8 @@ namespace HalcyonDesktop
             public long StartMs;    // 本轮第一条用户输入的时间（unix ms，0 表示未知）
             public long MaxMs;      // 本轮所有事件/步骤里最晚的时间（unix ms）
             public bool HasSteer;   // 首个过程证据之后还有插话输入（DSH：不能整轮折叠）
+            public bool Interrupted;   // 轮次被中断（停止生成/出错）：整轮控件行显示「已中断」，进度保留可折叠
+            public string InterruptReason;
             public List<Evt> Assistants = new List<Evt>();
             public long DurMs
             {
@@ -5416,7 +5412,8 @@ namespace HalcyonDesktop
                 cur.Assistants.Add(ev);
                 bool hasSteps = ev.steps != null && ev.steps.Count > 0;
                 bool hasReason = !string.IsNullOrEmpty(ev.reasoning) || (ev.reasonParts != null && ev.reasonParts.Count > 0);
-                if (hasSteps || hasReason || (IsLiveEv(ev) && ev.liveStatus != null)) cur.HasProcess = true;
+                if (hasSteps || hasReason || (IsLiveEv(ev) && ev.liveStatus != null) || ev.interrupted) cur.HasProcess = true;
+                if (ev.interrupted) { cur.Interrupted = true; if (!string.IsNullOrEmpty(ev.interruptReason)) cur.InterruptReason = ev.interruptReason; }
                 if (hasSteps)
                 {
                     cur.StepCount += ev.steps.Count;
@@ -5812,6 +5809,16 @@ namespace HalcyonDesktop
         // 整轮控件文案（对齐 DSH TurnProcessNodeView）：已完成，用时 X / 已完成
         private static string FoldLabel(TurnInfo turn)
         {
+            if (turn.Interrupted)
+            {
+                string reason = turn.InterruptReason ?? "";
+                if (reason.Length > 0 && reason != "aborted")
+                {
+                    string r = FirstLine(reason);
+                    if (r.Length > 0) return "已中断 · " + r;
+                }
+                return "已中断";
+            }
             long dur = turn.DurMs;
             return dur > 0 ? "已完成，用时 " + FmtRunDuration(dur) : "已完成";
         }
@@ -6121,6 +6128,29 @@ namespace HalcyonDesktop
             y += 24 + 10;
         }
 
+        // 已中断轮次的收尾标记：仅详细模式（无整轮控件行）时使用；标准/简洁模式的整轮控件行已显示「已中断」，不重复画
+        private void AddInterruptedNote(TurnInfo turn, ref int y, int colX, int colW)
+        {
+            string reason = turn.InterruptReason ?? "";
+            string text = "已中断";
+            if (reason.Length > 0 && reason != "aborted")
+            {
+                string r = FirstLine(reason);
+                if (r.Length > 0) text += " · " + r;
+            }
+            var b = new Block();
+            b.User = false;
+            b.Kind = 11;
+            b.Key = "INT:" + turn.Key;
+            b.Text = text;
+            b.X = colX;
+            b.Y = y;
+            b.W = colW - 4;
+            b.H = 24;
+            blocks.Add(b);
+            y += 24 + 4;
+        }
+
 
 
         // 工具步骤展开后的详情文本（对齐 DSH ToolRow 通用 IO 卡）：输入 / 输出 两段；没有内容则不可展开
@@ -6293,15 +6323,10 @@ namespace HalcyonDesktop
                     bool prevFollow, hadFollow = reasonBodyFollow.TryGetValue(bk, out prevFollow);
                     // 运行中默认跟随底部（用户手动滚离后保持）；结算后原来跟随底部的继续到底，手动滚离的保留位置
                     bool follow = bodyLive ? (hadFollow ? prevFollow : true) : (hadFollow && prevFollow);
-                    int revH = rhFull;
-                    if (bodyLive)
-                    {
-                        int rv;
-                        if (!revealShown.TryGetValue(key, out rv)) rv = 0;
-                        if (rv < rt.Length) revH = RevealedTextHeight(rlines, thinkLineH, rv, rhFull);
-                    }
+                    int revH = bodyLive ? RevealedBodyHeightOf(rb) : rhFull;
                     int followMax = bodyLive ? Math.Max(0, revH - rhShow) : bodyMax;
-                    int sc = follow ? Math.Min(bodyMax, followMax) : Math.Max(0, Math.Min(bodyMax, had ? prevSc : 0));
+                    int followFloor = follow && had ? prevSc : 0;
+                    int sc = follow ? Math.Min(bodyMax, Math.Max(followFloor, followMax)) : Math.Max(0, Math.Min(bodyMax, had ? prevSc : 0));
                     reasonBodyScroll[bk] = sc;
                     reasonBodyMax[bk] = bodyMax;
                     reasonBodyFollow[bk] = follow;
@@ -6616,12 +6641,82 @@ namespace HalcyonDesktop
             y += 4;
         }
 
+        // 整段重排（视图状态变化 / 点击展开收起 / 窗口缩放 / 动画帧用）；流式追加走 Recalc() 的增量路径
+        private void RecalcAll()
+        {
+            incValid = false;
+            Recalc();
+        }
+
+        private static int SigHash(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            unchecked
+            {
+                uint h = 2166136261;
+                for (int i = 0; i < s.Length; i++) { h ^= s[i]; h *= 16777619; }
+                return (int)h;
+            }
+        }
+
+        // 增量重排的前缀签名：最后一轮之前的所有事件 + 影响排版结果的视图状态
+        private string PrefixSig(List<TurnInfo> turns, int lastTi, int colX, int colW)
+        {
+            int end = lastTi > 0 ? turns[lastTi].Start : 0;
+            var sb = new StringBuilder(96 + end * 48);
+            sb.Append(colX).Append('|').Append(colW).Append('|').Append(transcriptView).Append('|').Append(collapseTiming).Append('|').Append(foldedReplies).Append('|')
+              .Append(P_FoldCompletedTurns ? 1 : 0).Append(P_LiveAutoDetail ? 1 : 0).Append(P_LiveProcessDetail ? 1 : 0).Append('|')
+              .Append(ActivePersonaId).Append('|').Append(ActivePersonaName).Append('\n');
+            for (int i = 0; i < end; i++)
+            {
+                var ev = events[i];
+                if (ev == null) { sb.Append("-\n"); continue; }
+                sb.Append(ev.role).Append(',').Append(ev.steered ? 1 : 0).Append(',').Append(ev.interrupted ? 1 : 0).Append(',').Append(ev.id).Append(',').Append(ev.ts).Append(',').Append(ev.replyTs).Append(',')
+                  .Append(ev.thinkMs).Append(',').Append(ev.personaId).Append(',').Append(ev.personaName).Append(',')
+                  .Append(ev.images != null ? ev.images.Count : 0).Append(',')
+                  .Append(ev.text != null ? ev.text.Length : -1).Append(':').Append(SigHash(ev.text)).Append(',')
+                  .Append(ev.reasoning != null ? ev.reasoning.Length : -1).Append(':').Append(SigHash(ev.reasoning)).Append(',');
+                if (ev.liveStatus != null)
+                    sb.Append(ev.liveStatus.Phase).Append('/').Append(ev.liveStatus.Label).Append('/').Append(ev.liveStatus.Detail).Append('/').Append(ev.liveStatus.Round).Append('/').Append(ev.liveStatus.ElapsedMs);
+                sb.Append(',');
+                if (ev.steps != null)
+                {
+                    for (int k = 0; k < ev.steps.Count; k++)
+                    {
+                        var st = ev.steps[k];
+                        if (st == null) { sb.Append("n;"); continue; }
+                        sb.Append(st.Name).Append('/').Append(st.Category).Append('/').Append(st.Status).Append('/').Append(st.Ok ? 1 : 0).Append('/').Append(st.Ms).Append('/').Append(st.ts).Append('/').Append(st.Id).Append('/')
+                          .Append(SigHash(st.Detail)).Append('/').Append(SigHash(st.Args)).Append('/').Append(SigHash(st.Output)).Append(';');
+                    }
+                }
+                sb.Append(',');
+                if (ev.reasonParts != null)
+                    for (int k = 0; k < ev.reasonParts.Count; k++)
+                    {
+                        var p = ev.reasonParts[k];
+                        if (p == null) continue;
+                        sb.Append('R').Append(p.ts).Append(':').Append(p.text != null ? p.text.Length : -1).Append(':').Append(SigHash(p.text)).Append(';');
+                    }
+                sb.Append(',');
+                if (ev.interimParts != null)
+                    for (int k = 0; k < ev.interimParts.Count; k++)
+                    {
+                        var p = ev.interimParts[k];
+                        if (p == null) continue;
+                        sb.Append('I').Append(p.ts).Append(':').Append(p.text != null ? p.text.Length : -1).Append(':').Append(SigHash(p.text)).Append(';');
+                    }
+                sb.Append('\n');
+            }
+            return sb.ToString();
+        }
+
         private void Recalc()
         {
-            blocks.Clear();
-            int y = PadTop;
             if (events.Count == 0)
             {
+                blocks.Clear();
+                incValid = false;
+                incTailBlockStart = -1;
                 SetContentHeight(0);
                 lastSigs.Clear();
                 fadeAt.Clear();
@@ -6634,19 +6729,43 @@ namespace HalcyonDesktop
             }
             int colX = ColLeft();
             int colW = ColWidth();
+            int y = PadTop;
             if (DshMode)
             {
-                groupClips.Clear();
-                liveReasonKeys.Clear();
-                groupAnimPending = false;
-                rowAnimSeen.Clear();
-                stepCacheSeen.Clear();
-                rowAnimPending = false;
+                bool wasAnim = groupAnimPending || rowAnimPending;
                 int dmax = (int)(colW * 0.68) - 32;
                 if (dmax < 60) dmax = 60;
                 var turns = BuildTurns();
-                for (int ti = 0; ti < turns.Count; ti++)
+                int lastTi = turns.Count - 1;
+                string psig = (incValid && !wasAnim) ? PrefixSig(turns, lastTi, colX, colW) : null;
+                bool inc = incValid && !wasAnim && psig == incPrefixSig && incTailBlockStart >= 0 && incTailBlockStart <= blocks.Count
+                    && incTailClipStart >= 0 && incTailClipStart <= groupClips.Count;
+                if (inc)
                 {
+                    // 只重排最后一轮：前缀块与组窗口原样保留
+                    blocks.RemoveRange(incTailBlockStart, blocks.Count - incTailBlockStart);
+                    if (groupClips.Count > incTailClipStart) groupClips.RemoveRange(incTailClipStart, groupClips.Count - incTailClipStart);
+                    y = incTailY;
+                }
+                else
+                {
+                    blocks.Clear();
+                    groupClips.Clear();
+                    rowAnimSeen.Clear();
+                    stepCacheSeen.Clear();
+                    y = PadTop;
+                }
+                liveReasonKeys.Clear();
+                groupAnimPending = false;
+                rowAnimPending = false;
+                for (int ti = inc ? lastTi : 0; ti < turns.Count; ti++)
+                {
+                    if (ti == lastTi)
+                    {
+                        incTailBlockStart = blocks.Count;
+                        incTailClipStart = groupClips.Count;
+                        incTailY = y;
+                    }
                     var turn = turns[ti];
                     for (int ei = turn.Start; ei < turn.End; ei++)
                     {
@@ -6670,6 +6789,7 @@ namespace HalcyonDesktop
                         // 完全展开：无组头、不折叠，思考行与工具行按时间顺序平铺
                         RenderVerboseTurn(turn, colX, colW, ref y);
                         if (turn.Live) AddRunningStatus(turn, ref y, colX, colW);
+                        if (turn.Interrupted) AddInterruptedNote(turn, ref y, colX, colW);
                         y += 4;
                         continue;
                     }
@@ -6695,6 +6815,8 @@ namespace HalcyonDesktop
                     if (turn.Live) AddRunningStatus(turn, ref y, colX, colW);
                     y += 4;
                 }
+                incPrefixSig = PrefixSig(turns, lastTi, colX, colW);
+                incValid = true;
                 PruneRevealState();
                 PruneGroupCaches(turns);
                 PruneRowAnim();
@@ -6711,6 +6833,9 @@ namespace HalcyonDesktop
                 return;
             }
 
+            blocks.Clear();
+            incValid = false;
+            y = PadTop;
             int bm = BubbleMaxWidth();
             int maxText = bm - 32;
             if (maxText < 60) maxText = 60;
@@ -6731,6 +6856,8 @@ namespace HalcyonDesktop
                 if (user) { parts = new List<string>(); parts.Add(text); }
                 else parts = QqSeg.Segments(text);
                 if (parts.Count == 0) parts.Add(text);
+                // 已中断且没有半截正文：不画空气泡，只留下方「已中断」标记
+                if (!user && ev.interrupted && text.Trim().Length == 0) parts.Clear();
                 for (int i = 0; i < parts.Count; i++)
                 {
                     string part = parts[i];
@@ -6772,6 +6899,23 @@ namespace HalcyonDesktop
                     if (i < parts.Count - 1) y += SegGap;
                     else y += Gap - 6;
                 }
+                if (!user && ev.interrupted)
+                {
+                    string reason = ev.interruptReason ?? "";
+                    string note = "已中断";
+                    if (reason.Length > 0 && reason != "aborted") { string r = FirstLine(reason); if (r.Length > 0) note += " · " + r; }
+                    var nb = new Block();
+                    nb.User = false;
+                    nb.Kind = 11;
+                    nb.Key = "INT:" + ThinkKey(ev);
+                    nb.Text = note;
+                    nb.X = colX;
+                    nb.Y = y;
+                    nb.W = colW - 4;
+                    nb.H = 24;
+                    blocks.Add(nb);
+                    y += 24 + 4;
+                }
             }
             SetContentHeight(y + 10);
             TrackFade();
@@ -6785,7 +6929,12 @@ namespace HalcyonDesktop
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            Recalc();
+            // 聊天区高度变化（队列条出现/消失、图片条、窗口缩放）时，原本贴着底部就继续保持贴底，
+            // 不能因为 MaxScroll 变大/变小就让 AtBottom() 变 false 把流式跟随弄断；用户已翻上去则不动
+            bool wasBottom = lastClientH <= 0 || scrollY >= Math.Max(0, contentHeight - lastClientH) - 6;
+            lastClientH = ClientSize.Height;
+            RecalcAll();
+            if (wasBottom) ScrollToBottom();
             Invalidate();
         }
 
@@ -6980,7 +7129,7 @@ namespace HalcyonDesktop
                 thinkOpen[k] = !cur;
             }
             bool stick = AtBottom();
-            Recalc();
+            RecalcAll();
             // 点开「已完成」时同步展开该轮的过程组：一次点击直接看到过程内容，之后仍可单独收起某个组
             if (k.StartsWith("T:") && turnOpen.ContainsKey(k) && turnOpen[k])
             {
@@ -6989,7 +7138,7 @@ namespace HalcyonDesktop
                 foreach (var b in blocks)
                     if (b.Kind == 7 && b.Key != null && b.Key.Contains(tk) && !groupOpen.ContainsKey(b.Key))
                     { groupOpen[b.Key] = true; changed = true; }
-                if (changed) Recalc();
+                if (changed) RecalcAll();
             }
             if (stick) ScrollToBottom();
             Invalidate();
@@ -7008,7 +7157,7 @@ namespace HalcyonDesktop
             foreach (var d in dead) stepOpen.Remove(d);
             dead.Clear();
             foreach (var kv in reasonBodyScroll) if (kv.Key.Contains(turnKey)) dead.Add(kv.Key);
-            foreach (var d in dead) { reasonBodyScroll.Remove(d); reasonBodyMax.Remove(d); reasonBodyFollow.Remove(d); }
+            foreach (var d in dead) { reasonBodyScroll.Remove(d); reasonBodyMax.Remove(d); reasonBodyFollow.Remove(d); reasonRevealPeak.Remove(d); }
         }
 
         // 限高组内部滚动（DSH：滚轮在组正文上时滚动组内，到达边缘后交给外层）
@@ -7073,9 +7222,16 @@ namespace HalcyonDesktop
         }
 
         // 按已揭示字符数算文字高度（完整行数 + 当前行已揭示比例 × 行高，再加正文上下留白 12px）
+        // 行内比例按「满行容量」算，不按当前行自己的字符数算：流式追加时最后一行还没写满，
+        // 它的字符数会随新文本到达变长，若拿它当分母，同一已揭示位置算出的高度会反而变小，正文滚动就会回跳
         private static int RevealedTextHeight(List<TextLine> lines, int lineH, int reveal, int fullH)
         {
             if (reveal < 0 || lines == null || lines.Count == 0) return fullH;
+            int cap = 0;
+            for (int i = 0; i < lines.Count - 1; i++)
+                if (lines[i].DispLen > cap) cap = lines[i].DispLen;
+            if (cap <= 0) cap = lines[0].DispLen;
+            if (cap <= 0) return fullH;
             double linePos = 0;
             for (int i = 0; i < lines.Count; i++)
             {
@@ -7084,7 +7240,7 @@ namespace HalcyonDesktop
                 if (reveal <= ln.Start) break;
                 int inLine = reveal - ln.Start;
                 if (inLine >= ln.DispLen) linePos += 1;
-                else { linePos += (double)inLine / ln.DispLen; break; }
+                else { linePos += Math.Min(1.0, (double)inLine / cap); break; }
             }
             int h = (int)Math.Round(linePos * lineH) + 12;
             if (h < 0) h = 0;
@@ -7100,13 +7256,29 @@ namespace HalcyonDesktop
             return RevealedTextHeight(b.Lines, lh, b.RevealChars, fullH);
         }
 
+        // 运行中已揭示高度取高水位：文本按突发块到达时 revealShown 会一帧落后于新长度，
+        // 直接按当帧算会让高度回缩、正文与紫条一起往下跳，然后下一帧又追上去，表现为反复上下跳动
+        private int RevealedBodyHeightOf(Block b)
+        {
+            if (b == null) return 0;
+            int fullH = b.FullH > 0 ? b.FullH : b.H;
+            if (!b.Live) return b.RevealChars < 0 ? fullH : RevealedBodyHeight(b);
+            string bk = b.SelId ?? b.Key;
+            int raw = RevealedBodyHeight(b);
+            if (bk == null) return raw;
+            int peak;
+            reasonRevealPeak.TryGetValue(bk, out peak);
+            if (raw > peak) { peak = raw; reasonRevealPeak[bk] = peak; }
+            return peak > fullH ? fullH : peak;
+        }
+
         // 运行中的思考正文只能滚到已揭示文字的底部，避免把还没渐出的空白区滚进可视区
         private int ReasonBodyRevealMax(Block b)
         {
             if (b == null || b.Kind != 3) return 0;
             int fullMax = Math.Max(0, b.FullH - b.H);
             if (!b.Live) return fullMax;
-            int rm = Math.Max(0, RevealedBodyHeight(b) - b.H);
+            int rm = Math.Max(0, RevealedBodyHeightOf(b) - b.H);
             return rm < fullMax ? rm : fullMax;
         }
 
@@ -7116,7 +7288,7 @@ namespace HalcyonDesktop
         {
             int fullH = b.FullH > 0 ? b.FullH : b.H;
             int fullBar = Math.Max(4, Math.Min(fullH, b.H) - 8);
-            int h = RevealedBodyHeight(b) - 8;
+            int h = RevealedBodyHeightOf(b) - 8;
             if (h < 4) h = 4;
             if (h > fullBar) h = fullBar;
             return h;
@@ -7420,7 +7592,11 @@ namespace HalcyonDesktop
             if (TryScrollReasonBody(p, delta)) return true;
             if (DshMode && groupClips.Count > 0)
             {
+                // 滚轮触发范围锁在思考窗（红框）内：横向落在对话列内、纵向落在组窗口内才滚思考窗；
+                // 红框外（左侧空白、下方回复区等）滚动对话页本身；两个区域互不串扰，窗内滚到边界也不带动对话页
                 int wy = p.Y + scrollY;
+                int gx0 = ColLeft() - 4, gx1 = ColLeft() + ColWidth() + 4;
+                if (p.X >= gx0 && p.X <= gx1)
                 for (int i = 0; i < groupClips.Count; i++)
                 {
                     var c = groupClips[i];
@@ -7557,7 +7733,13 @@ namespace HalcyonDesktop
                     g.SetClip(bc);
                     paintClip = bc;
                 }
-                if (DshMode && !b.User && (b.Kind == 6 || b.Kind == 7))
+                if (!b.User && b.Kind == 11)
+                {
+                    // 已中断标记：静态灰字，工作模式与气泡模式共用
+                    TDraw(g, b.Text ?? "已中断", thinkLabelFont, new Rectangle(b.X, by, Math.Max(10, b.W), 24), Theme.TextTer,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                }
+                else if (DshMode && !b.User && (b.Kind == 6 || b.Kind == 7))
                 {
                     bool hov = thinkHoverKey == b.Key;
                     Color cc = hov ? Theme.TextSec : Theme.TextTer;
@@ -9185,6 +9367,8 @@ namespace HalcyonDesktop
         public event Action<bool> OverrideDshAiFontChanged;
         public event Action<string> BusyEnterChanged;
         public event Action Closed;
+        // 关于页「前往插件商店」等跳转：由 MainForm 接收后关掉浮层并切到对应页面
+        public event Action<string> NavigateRequested;
 
         // 通用：启动默认页面 / 开机自启 / 启动时带起 WhaleLife；个性化：对话字体 / 对话字号
         public float FontSize = 10f;
@@ -9226,6 +9410,8 @@ namespace HalcyonDesktop
         private readonly Font stepValueFont = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
         private readonly Font aboutNameFont = new Font("Microsoft YaHei UI", 20F, FontStyle.Bold);
         private readonly Font aboutSubFont = new Font("Microsoft YaHei UI", 9.5F);
+        private readonly Font aboutSmallFont = new Font("Microsoft YaHei UI", 7F);
+        private readonly Font aboutBtnFont = new Font("Microsoft YaHei UI", 8.5F);
         private Font previewFont = null;
 
         private const string SegRxPrefix = @".*?[";
@@ -9243,6 +9429,16 @@ namespace HalcyonDesktop
         private string segStatus = "";
         private int segStatusKind = 0; // 0 普通/未保存, 1 成功, 2 错误
         private bool hoverSegToggle = false, hoverSegSave = false, hoverSegReset = false;
+        // 关于 · 检查更新：只做检查 + 提示 + 跳转，不自动下载/安装，不写 settings.json
+        private bool aboutCheckBusy = false;
+        private string aboutCheckMsg = "";   // 状态行文字（发现新版本 / 已是最新 / 失败）
+        private int aboutCheckKind = 0;      // 0 无 1 本次运行刚发现新版（按键行显示前往商店/查看说明） 2 已是最新 3 失败
+        private string aboutCheckUrl = "";   // 本次发现新版的发行说明链接（只接受 http/https）
+        private string aboutKnownLatest = ""; // 已知的新版本号（写进 ui-settings.json，重启后状态行仍显示「发现新版本」）
+        private int aboutCheckSeq = 0;       // 切页/关窗后让在途结果作废
+        private bool hoverAboutCheck = false, hoverAboutStore = false, hoverAboutNotes = false;
+        private int aboutPress = 0;          // 0 无 1 检查更新 2 前往商店 3 查看说明
+        private System.Windows.Forms.Timer aboutSpinTimer;
         // “启用分段”开关的墨滴动效（参考 ui-moments 的 Ink Switch）：segInkT 0=关 1=开
         private float segInkT = 1f;
         private float segInkTarget = 1f;
@@ -9256,13 +9452,19 @@ namespace HalcyonDesktop
 
         private readonly string[] sectionIds = new string[] { "general", "personalize", "chat", "about" };
         private readonly string[] sectionLabels = new string[] { "通用", "个性化", "对话模式", "关于" };
-        private readonly string[] appearanceValues = { "light", "default", "dark", "system" };
-        private readonly string[] appearanceLabels = { "浅色", "墨蓝", "深色", "跟随系统" };
-        private readonly string[] accentValues = { "blue", "purple", "cyan", "pink", "gray" };
-        private readonly string[] accentLabels = { "蓝", "紫", "青", "粉", "灰" };
+        private readonly string[] appearanceValues = { "light", "dark", "default", "system" };
+        private readonly string[] appearanceLabels = { "浅色", "深色", "灰色", "跟随系统" };
+        private readonly string[] accentValues = { "blue", "cyan", "pink", "gpt", "claude", "gemini", "deepseek" };
+        private readonly string[] accentLabels = { "蓝色", "青色", "粉色", "雾紫", "暖橙", "鸢紫", "藏蓝" };
         private string appearance = "light";
         private string accent = "blue";
         private int hoverAccent = -1;
+        // 强调色轮盘：选中位固定在中间，点两侧选项/滚轮只滚动选项（accentWheelPos 为以项索引为单位的浮点位置）
+        private const int AccentWheelNone = int.MinValue;
+        private int accentWheelTarget = AccentWheelNone;
+        private float accentWheelPos = 0f;
+        private long accentWheelTick = 0;
+        private System.Windows.Forms.Timer accentWheelTimer;
         private int active = 0;
         private int hoverNav = -1;
         private int hoverApp = -1;
@@ -9307,6 +9509,9 @@ namespace HalcyonDesktop
         private readonly Font rowDescFont = new Font("Microsoft YaHei UI", 8.5F);
         private readonly Font pillFont = new Font("Microsoft YaHei UI", 8.5F);
         private readonly Font segBtnFont = new Font("Microsoft YaHei UI", 8F);
+        private readonly Font accentWheelFont0 = new Font("Microsoft YaHei UI", 10F);
+        private readonly Font accentWheelFont1 = new Font("Microsoft YaHei UI", 9F);
+        private readonly Font accentWheelFont2 = new Font("Microsoft YaHei UI", 8F);
 
         private static string SettingsPath()
         {
@@ -9399,6 +9604,19 @@ namespace HalcyonDesktop
             var d = ReadSettings();
             d["foldedReplies"] = v == "final" ? "final" : "all";
             WriteSettings(d);
+        }
+
+        // ===== 关于页：已知的新版本（重启后状态行仍显示「发现新版本」，按键行重置为「检查更新」）=====
+        private static void SaveAboutKnown(string latest)
+        {
+            try
+            {
+                var d = ReadSettings();
+                if (string.IsNullOrEmpty(latest)) d.Remove("aboutLatest");
+                else d["aboutLatest"] = latest;
+                WriteSettings(d);
+            }
+            catch { }
         }
 
         // ===== 通用：消息字号 / 启动默认页面 / 开机自启 =====
@@ -9611,7 +9829,7 @@ namespace HalcyonDesktop
             string v = "0.1.0";
             try
             {
-                string path = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "plugin.yaml"));
+                string path = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "plugin.yaml"));
                 if (File.Exists(path))
                 {
                     foreach (var line in File.ReadAllLines(path, Encoding.UTF8))
@@ -9781,12 +9999,23 @@ namespace HalcyonDesktop
                 seg["regex"] = rx;
                 seg["cleanupRegex"] = cl;
                 seg["enabled"] = SegEnabled;
-                var root = new Dictionary<string, object>();
-                root["seg"] = seg;
                 string path = SegPath();
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(path, new JavaScriptSerializer().Serialize(root), new UTF8Encoding(false));
+                var js = new JavaScriptSerializer();
+                // 合并写入：settings.json 里还有插件自己的设置（如 desktopStartup），只替换 seg，其余原样保留
+                var root = new Dictionary<string, object>();
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        var cur = js.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
+                        if (cur != null) foreach (var kv in cur) root[kv.Key] = kv.Value;
+                    }
+                }
+                catch { root.Clear(); }
+                root["seg"] = seg;
+                File.WriteAllText(path, js.Serialize(root), new UTF8Encoding(false));
                 SegMaxLength = ml;
                 SegRegex = rx;
                 SegCleanup = cl;
@@ -10111,6 +10340,19 @@ namespace HalcyonDesktop
             segAnimTimer = new System.Windows.Forms.Timer();
             segAnimTimer.Interval = 15;
             segAnimTimer.Tick += delegate { StepSegAnim(); };
+            accentWheelTimer = new System.Windows.Forms.Timer();
+            accentWheelTimer.Interval = 15;
+            accentWheelTimer.Tick += delegate { StepAccentWheel(); };
+            SyncAccentWheel();
+            LoadAboutKnown();
+            // 检查中时转小圈：只在请求进行时跑，结果回来或切页/关窗即停
+            aboutSpinTimer = new System.Windows.Forms.Timer();
+            aboutSpinTimer.Interval = 16;
+            aboutSpinTimer.Tick += delegate
+            {
+                if (!aboutCheckBusy) { aboutSpinTimer.Stop(); return; }
+                Invalidate();
+            };
         }
 
         private void StepSegAnim()
@@ -10202,6 +10444,66 @@ namespace HalcyonDesktop
             if (segAnimTimer != null) segAnimTimer.Start();
         }
 
+        private void SyncAccentWheel()
+        {
+            accentWheelTarget = AccentWheelIndex(accent);
+            accentWheelPos = accentWheelTarget;
+            if (accentWheelTimer != null) accentWheelTimer.Stop();
+        }
+
+        // 把轮盘滚到指定位置并选中居中项：选中槽固定在中间不动，滚动的是选项本身
+        // 位置可越界，居中项按项数取模回绕（选项首尾相接成环）
+        private void ScrollAccentWheelTo(int target)
+        {
+            accentWheelTarget = target;
+            accentWheelTick = Ui.NowMs();
+            if (Math.Abs(accentWheelPos - target) > 0.001f && accentWheelTimer != null) accentWheelTimer.Start();
+            else accentWheelPos = target;
+            hoverAccent = -1;
+            SetAccent(accentValues[AccentWheelWrap(target)]);
+            Invalidate();
+        }
+
+        private void StepAccentWheel(int dir)
+        {
+            int cur = accentWheelTarget == AccentWheelNone ? AccentWheelIndex(accent) : accentWheelTarget;
+            ScrollAccentWheelTo(cur + dir);
+        }
+
+        private void StepAccentWheel()
+        {
+            if (accentWheelTarget == AccentWheelNone) { if (accentWheelTimer != null) accentWheelTimer.Stop(); return; }
+            long now = Ui.NowMs();
+            float dt = (now - accentWheelTick) / 1000f;
+            accentWheelTick = now;
+            if (dt <= 0f || dt > 0.08f) dt = 0.016f;
+            float diff = accentWheelTarget - accentWheelPos;
+            float adiff = Math.Abs(diff);
+            if (adiff <= 0.001f)
+            {
+                SettleAccentWheel();
+                return;
+            }
+            float step = adiff * (1f - (float)Math.Exp(-dt * 16f));
+            float minStep = dt * 2.2f;
+            if (step < minStep) step = minStep;
+            if (step >= adiff) accentWheelPos = accentWheelTarget;
+            else accentWheelPos += Math.Sign(diff) * step;
+            if (Math.Abs(accentWheelTarget - accentWheelPos) <= 0.001f) SettleAccentWheel();
+            else Invalidate();
+        }
+
+        // 停下时把位置折回 0..n-1，画面不变，位置数值不会越滚越大
+        private void SettleAccentWheel()
+        {
+            int n = accentValues.Length;
+            int shift = (int)Math.Floor(accentWheelTarget / (double)n) * n;
+            accentWheelTarget -= shift;
+            accentWheelPos = accentWheelTarget;
+            if (accentWheelTimer != null) accentWheelTimer.Stop();
+            Invalidate();
+        }
+
         public void Open(Image image)
         {
             if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
@@ -10258,8 +10560,10 @@ namespace HalcyonDesktop
             shakeT = -1f;
             shakeRow = -1;
             if (segAnimTimer != null) segAnimTimer.Stop();
+            SyncAccentWheel();
             segStatus = "";
             segStatusKind = 0;
+            ResetAboutCheck();
             Visible = true;
             LayoutSegControls();
             BringToFront();
@@ -10272,6 +10576,8 @@ namespace HalcyonDesktop
             if (!Visible) return;
             Visible = false;
             LayoutSegControls();
+            ResetAboutCheck();
+            if (accentWheelTimer != null) accentWheelTimer.Stop();
             if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
             if (Closed != null) Closed();
         }
@@ -10280,6 +10586,7 @@ namespace HalcyonDesktop
         {
             if (disposing)
             {
+                if (accentWheelTimer != null) { accentWheelTimer.Stop(); accentWheelTimer.Dispose(); accentWheelTimer = null; }
                 if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
             }
             base.Dispose(disposing);
@@ -10512,15 +10819,15 @@ namespace HalcyonDesktop
                 }
                 else if (i == 1)
                 {
-                    // 默认：Halcyon 四角星
-                    using (var p = Ui.Sparkle(new RectangleF(cx - 8, cy - 8, 16, 16)))
-                    using (var b = new SolidBrush(col)) g.FillPath(b, p);
-                }
-                else if (i == 2)
-                {
                     // 深色：月亮
                     using (var b = new SolidBrush(col)) g.FillEllipse(b, cx - 8, cy - 8, 16, 16);
                     using (var b = new SolidBrush(cardFill)) g.FillEllipse(b, cx - 2, cy - 10, 14, 14);
+                }
+                else if (i == 2)
+                {
+                    // 灰色（默认）：Halcyon 四角星
+                    using (var p = Ui.Sparkle(new RectangleF(cx - 8, cy - 8, 16, 16)))
+                    using (var b = new SolidBrush(col)) g.FillPath(b, p);
                 }
                 else
                 {
@@ -10612,50 +10919,167 @@ namespace HalcyonDesktop
         {
             var c = ContentRect();
             var last = AppearanceCardRect(appearanceValues.Length - 1);
-            return new Rectangle(c.X + 24, last.Bottom + 46, c.Width - 48, 62);
+            return new Rectangle(c.X + 24, last.Bottom + 46, c.Width - 48, 128);
         }
 
-        private Rectangle AccentChipRect(int i)
+        // 强调色轮盘：选中位固定在中间（一个 92×46 的槽），选项首尾相接成环，以 accentWheelPos 为中心向两侧排开、越远越小越淡
+        private const float AccentWheelStep = 92f;
+        private const int AccentWheelSlotW = 92;
+        private const int AccentWheelSlotH = 46;
+
+        private int AccentWheelIndex(string id)
+        {
+            for (int i = 0; i < accentValues.Length; i++) if (accentValues[i] == id) return i;
+            return 0;
+        }
+
+        private int AccentWheelWrap(int pos)
+        {
+            int n = accentValues.Length;
+            int m = pos % n;
+            return m < 0 ? m + n : m;
+        }
+
+        // 第 i 项相对轮盘位置 pos 的环形偏移，落在 [-n/2, n/2) 内
+        private float AccentWheelOffset(int i, float pos)
+        {
+            int n = accentValues.Length;
+            float half = n / 2f;
+            float d = (i - pos) % n;
+            if (d >= half) d -= n;
+            if (d < -half) d += n;
+            return d;
+        }
+
+        // 内容区够宽时两侧各露 2 个（共 5 个），窄时各露 1 个（共 3 个）
+        private int AccentWheelRadius()
         {
             var r = AccentRowRect();
-            const int cw = 48, ch = 32, gap = 6;
-            int total = accentValues.Length * cw + (accentValues.Length - 1) * gap;
-            int x = r.Right - total + i * (cw + gap);
-            return new Rectangle(x, r.Y + (r.Height - ch) / 2, cw, ch);
+            return r.Width >= 420 ? 2 : 1;
+        }
+
+        private int AccentWheelCenterY()
+        {
+            return AccentRowRect().Y + 52 + 38;
+        }
+
+        private Rectangle AccentWheelSlotRect()
+        {
+            var r = AccentRowRect();
+            int cy = AccentWheelCenterY();
+            return new Rectangle(r.X + r.Width / 2 - AccentWheelSlotW / 2, cy - AccentWheelSlotH / 2, AccentWheelSlotW, AccentWheelSlotH);
+        }
+
+        private static float AccentWheelScale(float ad)
+        {
+            return Math.Max(0.3f, 1f - 0.20f * ad);
+        }
+
+        private float AccentWheelAlpha(float ad)
+        {
+            int radius = AccentWheelRadius();
+            if (ad <= radius) return 1f;
+            if (ad >= radius + 1f) return 0f;
+            return radius + 1f - ad;
+        }
+
+        // 第 i 项在当前轮盘位置下的矩形；超出可见范围返回 Empty
+        private Rectangle AccentWheelItemRect(int i)
+        {
+            var r = AccentRowRect();
+            float d = AccentWheelOffset(i, accentWheelPos);
+            float ad = Math.Abs(d);
+            if (ad >= AccentWheelRadius() + 1f) return Rectangle.Empty;
+            float scale = AccentWheelScale(ad);
+            int w = (int)Math.Round(AccentWheelSlotW * scale);
+            int h = (int)Math.Round(AccentWheelSlotH * scale);
+            float cx = r.X + r.Width / 2f + d * AccentWheelStep;
+            int cy = AccentWheelCenterY();
+            return new Rectangle((int)Math.Round(cx - w / 2f), cy - h / 2, w, h);
+        }
+
+        private static Color AccentFade(Color c, float k)
+        {
+            int al = (int)Math.Round(c.A * Math.Max(0f, Math.Min(1f, k)));
+            return Color.FromArgb(al, c.R, c.G, c.B);
         }
 
         private void DrawAccentPicker(Graphics g)
         {
             var r = AccentRowRect();
-            TextRenderer.DrawText(g, "强调色", rowTitleFont, new Rectangle(r.X, r.Y + 10, r.Width - 280, 22), Theme.TextPri,
+            TextRenderer.DrawText(g, "强调色", rowTitleFont, new Rectangle(r.X, r.Y + 6, r.Width, 22), Theme.TextPri,
                 TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, "只改变选中态、按钮、链接等强调色，不影响明暗", rowDescFont,
-                new Rectangle(r.X, r.Y + 33, r.Width - 280, 18), Theme.TextTer,
+                new Rectangle(r.X, r.Y + 29, r.Width, 18), Theme.TextTer,
                 TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+
+            // 中间固定一个选中槽做底托；选中项的胶囊跟着选项滑进槽里，槽本身不动
+            var slot = AccentWheelSlotRect();
+            using (var path = Ui.RoundRect(slot, 14))
+            using (var b = new SolidBrush(Theme.PanelBg)) g.FillPath(b, path);
+            using (var path = Ui.RoundRect(slot, 14))
+            using (var pen = new Pen(Theme.PillBorder, 1f)) g.DrawPath(pen, path);
+
+            int radius = AccentWheelRadius();
+            var order = new List<int>();
             for (int i = 0; i < accentValues.Length; i++)
+                if (Math.Abs(AccentWheelOffset(i, accentWheelPos)) < radius + 1f) order.Add(i);
+            order.Sort(delegate(int a, int b)
             {
-                var cr = AccentChipRect(i);
-                bool sel = accent == accentValues[i];
-                bool hov = hoverAccent == i;
-                Color fill = sel ? Theme.SideSel : (hov ? Theme.PillHover : Theme.PanelBg);
-                using (var path = Ui.RoundRect(cr, 10))
-                using (var b = new SolidBrush(fill)) g.FillPath(b, path);
-                using (var path = Ui.RoundRect(cr, 10))
-                using (var pen = new Pen(sel ? Theme.AccentLine : (hov ? Theme.PillHoverBorder : Theme.PillBorder), sel ? 1.4f : 1f))
-                    g.DrawPath(pen, path);
-                Color sw = Theme.AccentSwatch(accentValues[i]);
-                int dotX = cr.X + 9, dotY = cr.Y + (cr.Height - 12) / 2;
-                using (var b = new SolidBrush(sw)) g.FillEllipse(b, dotX, dotY, 12, 12);
-                if (sel)
+                return Math.Abs(AccentWheelOffset(b, accentWheelPos)).CompareTo(Math.Abs(AccentWheelOffset(a, accentWheelPos)));
+            });
+
+            var oldHint = g.TextRenderingHint;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            try
+            {
+                foreach (int i in order)
                 {
-                    using (var pen = new Pen(Theme.AccentInk, 1.2f))
-                        g.DrawEllipse(pen, dotX - 2.5f, dotY - 2.5f, 17, 17);
+                    float ad = Math.Abs(AccentWheelOffset(i, accentWheelPos));
+                    float alpha = AccentWheelAlpha(ad);
+                    if (alpha <= 0.02f) continue;
+                    var cr = AccentWheelItemRect(i);
+                    if (cr.IsEmpty) continue;
+                    bool sel = accent == accentValues[i];
+                    bool hov = hoverAccent == i;
+                    float scale = AccentWheelScale(ad);
+                    if (sel || (hov && ad >= 0.5f))
+                    {
+                        int rad = Math.Max(6, (int)Math.Round(14 * scale));
+                        Color pfill = sel ? Theme.SideSel : Theme.PillHover;
+                        Color pbd = sel ? Theme.AccentLine : Theme.PillHoverBorder;
+                        using (var path = Ui.RoundRect(cr, rad))
+                        using (var b = new SolidBrush(AccentFade(pfill, alpha))) g.FillPath(b, path);
+                        using (var path = Ui.RoundRect(cr, rad))
+                        using (var pen = new Pen(AccentFade(pbd, alpha), sel ? 1.4f : 1f)) g.DrawPath(pen, path);
+                    }
+                    Color sw = Theme.AccentSwatch(accentValues[i]);
+                    int dsz = Math.Max(9, (int)Math.Round(14 * scale));
+                    int gap = Math.Max(4, (int)Math.Round(7 * scale));
+                    Font lf = ad < 0.5f ? accentWheelFont0 : (ad < 1.5f ? accentWheelFont1 : accentWheelFont2);
+                    string label = accentLabels[i];
+                    SizeF ts = g.MeasureString(label, lf);
+                    float total = dsz + gap + ts.Width;
+                    float x0 = cr.X + (cr.Width - total) / 2f;
+                    int dotX = (int)Math.Round(x0);
+                    int dotY = cr.Y + (cr.Height - dsz) / 2;
+                    using (var b = new SolidBrush(AccentFade(sw, alpha))) g.FillEllipse(b, dotX, dotY, dsz, dsz);
+                    if (sel)
+                    {
+                        using (var pen = new Pen(AccentFade(Theme.AccentInk, alpha), 1.4f))
+                            g.DrawEllipse(pen, dotX - 3f, dotY - 3f, dsz + 6f, dsz + 6f);
+                    }
+                    Color lc = sel ? Theme.TextPri : (hov ? Theme.TextPri : Theme.TextSec);
+                    using (var b = new SolidBrush(AccentFade(lc, alpha)))
+                    using (var sf = new StringFormat(StringFormatFlags.NoWrap))
+                    {
+                        sf.Alignment = StringAlignment.Near;
+                        sf.LineAlignment = StringAlignment.Center;
+                        g.DrawString(label, lf, b, new RectangleF(x0 + dsz + gap, cr.Y, ts.Width + 2f, cr.Height), sf);
+                    }
                 }
-                TextRenderer.DrawText(g, accentLabels[i], pillFont,
-                    new Rectangle(dotX + 18, cr.Y, cr.Width - 30, cr.Height),
-                    sel ? Theme.TextPri : (hov ? Theme.TextPri : Theme.TextSec),
-                    TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
+            finally { g.TextRenderingHint = oldHint; }
         }
 
         private Rectangle FontFamilyRowRect()
@@ -10850,16 +11274,22 @@ namespace HalcyonDesktop
             return new Rectangle(s.X + 3 + i * w, s.Y + 3, w, s.Height - 6);
         }
 
+        private int AccentFocusIndex()
+        {
+            return appearanceValues.Length;
+        }
+
         private int FontFamilyFocusIndex()
         {
-            return appearanceValues.Length + accentValues.Length;
+            return appearanceValues.Length + 1;
         }
 
         private int FocusCount()
         {
             if (active == 0) return 7;                           // 启动默认页面下拉+三个开关+关闭窗口两项+繁忙时的发送行为
-            if (active == 1) return 4 + accentValues.Length + 4; // 外观4+强调色N+对话字体下拉+字号±+覆盖工作模式AI
+            if (active == 1) return 4 + 1 + 4;                   // 外观4+强调色轮盘+对话字体下拉+字号±+覆盖工作模式AI
             if (active == 2) return 5;                            // 两种模式均 5 项
+            if (active == 3) return aboutCheckKind == 1 ? (AboutHasNotes() ? 2 : 1) : 1; // 按键行：检查更新 / 前往商店+查看说明
             return 0;
         }
 
@@ -10887,8 +11317,8 @@ namespace HalcyonDesktop
             {
                 if (i < appearanceValues.Length) return AppearanceCardRect(i);
                 int a = i - appearanceValues.Length;
-                if (a < accentValues.Length) return AccentChipRect(a);
-                int f = a - accentValues.Length;
+                if (a == 0) return AccentWheelSlotRect();
+                int f = a - 1;
                 if (f == 0) return FontFamilySelectRect();
                 if (f == 1) return FontMinusRect();
                 if (f == 2) return FontPlusRect();
@@ -10908,6 +11338,15 @@ namespace HalcyonDesktop
                     if (i == 3) return SegSaveRect();
                     if (i == 4) return SegResetRect();
                 }
+            }
+            else if (active == 3)
+            {
+                if (aboutCheckKind == 1)
+                {
+                    if (i == 0) return AboutStoreRect();
+                    if (i == 1 && AboutHasNotes()) return AboutNotesRect();
+                }
+                else if (i == 0) return AboutCheckRect();
             }
             return Rectangle.Empty;
         }
@@ -10936,8 +11375,8 @@ namespace HalcyonDesktop
             {
                 if (i < appearanceValues.Length) { SetAppearance(appearanceValues[i]); return; }
                 int a = i - appearanceValues.Length;
-                if (a < accentValues.Length) { SetAccent(accentValues[a]); return; }
-                int f = a - accentValues.Length;
+                if (a == 0) { StepAccentWheel(1); return; }
+                int f = a - 1;
                 if (f == 0) { OpenDropdownByKeyboard(i); return; }
                 if (f == 1) { ChangeFontSize(-FontStep); return; }
                 if (f == 2) { ChangeFontSize(FontStep); return; }
@@ -10966,6 +11405,15 @@ namespace HalcyonDesktop
                     else if (i == 3) SaveSeg();
                     else if (i == 4) ResetSeg();
                 }
+            }
+            else if (active == 3)
+            {
+                if (aboutCheckKind == 1)
+                {
+                    if (i == 0) OpenPluginStore();
+                    else if (i == 1 && AboutHasNotes()) OpenReleaseNotes();
+                }
+                else if (i == 0) StartAboutCheck();
             }
         }
 
@@ -11296,24 +11744,12 @@ namespace HalcyonDesktop
             TextRenderer.DrawText(g, name, aboutNameFont,
                 new Rectangle(c.X, top + 86, c.Width, nsz.Height), Theme.TextPri,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            string ver = "版本 " + AppVersion();
-            var vsz = TextRenderer.MeasureText(ver, pillFont, Size.Empty, TextFormatFlags.NoPadding);
-            int vw = vsz.Width + 28, vh = 28;
-            var vr = new Rectangle(cx - vw / 2, top + 86 + nsz.Height + 14, vw, vh);
-            using (var path = Ui.RoundRect(vr, 14))
-            using (var b = new SolidBrush(Theme.SideSel)) g.FillPath(b, path);
-            using (var path = Ui.RoundRect(vr, 14))
-            using (var pen = new Pen(Theme.SideSelLine, 1f)) g.DrawPath(pen, path);
-            TextRenderer.DrawText(g, ver, pillFont, vr, Theme.AccentInk,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            string sub = "WL桌面控制台";
-            var ssz = TextRenderer.MeasureText(sub, aboutSubFont, Size.Empty, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, sub, aboutSubFont,
-                new Rectangle(c.X, vr.Bottom + 14, c.Width, ssz.Height), Theme.TextTer,
+            // 副标题在名称正下方，按键行与状态行在副标题下面
+            var subR = AboutSubRect();
+            TextRenderer.DrawText(g, "WL桌面控制台", aboutSubFont, subR, Theme.TextTer,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            int cardW = Math.Min(c.Width - 96, 420);
-            var card = new Rectangle(cx - cardW / 2, vr.Bottom + 56, cardW, 3 * 44 + 12);
+            var card = AboutCardRect();
             using (var path = Ui.RoundRect(card, 14))
             using (var b = new SolidBrush(Theme.PanelBg)) g.FillPath(b, path);
             using (var path = Ui.RoundRect(card, 14))
@@ -11333,6 +11769,389 @@ namespace HalcyonDesktop
                         g.DrawLine(pen, rr.X, rr.Bottom, rr.Right, rr.Bottom);
                 }
             }
+            DrawAboutUpdate(g);
+        }
+
+        // 副标题「WL桌面控制台」的位置：名称正下方
+        private Rectangle AboutSubRect()
+        {
+            var c = ContentRect();
+            int top = c.Y + 92;
+            var nsz = TextRenderer.MeasureText("Halcyon", aboutNameFont, Size.Empty, TextFormatFlags.NoPadding);
+            var ssz = TextRenderer.MeasureText("WL桌面控制台", aboutSubFont, Size.Empty, TextFormatFlags.NoPadding);
+            return new Rectangle(c.X, top + 86 + nsz.Height + 14, c.Width, ssz.Height);
+        }
+
+        // 小按键：三个按钮都是四个字，统一固定尺寸 67×22（字号加大后按钮尺寸保持不变）
+        private const int AboutRowH = 22, AboutBtnW = 67, AboutBtnGap = 8;
+
+        // 按键行：「检查更新」；发现新版后这一行换成「前往商店」+「查看说明」（横向居中）
+        private Rectangle AboutCheckRect()
+        {
+            var c = ContentRect();
+            int cx = c.X + c.Width / 2;
+            var sub = AboutSubRect();
+            return new Rectangle(cx - AboutBtnW / 2, sub.Bottom + 16, AboutBtnW, AboutRowH);
+        }
+
+        // 信息卡：固定在按键行/状态行下方，结果出现与否卡片都不跳动
+        private Rectangle AboutCardRect()
+        {
+            var c = ContentRect();
+            int cx = c.X + c.Width / 2;
+            int cardW = Math.Min(c.Width - 96, 420);
+            var st = AboutStatusRect();
+            return new Rectangle(cx - cardW / 2, st.Bottom + 22, cardW, 3 * 44 + 12);
+        }
+
+        // 状态行：发现新版本 / 已是最新 / 检查失败（和原来「已是最新版本」同一位置、同一字号）
+        private Rectangle AboutStatusRect()
+        {
+            var c = ContentRect();
+            var b = AboutCheckRect();
+            return new Rectangle(c.X + 24, b.Bottom + 10, c.Width - 48, 16);
+        }
+
+        private bool AboutHasNotes()
+        {
+            string u = aboutCheckUrl ?? "";
+            return u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || u.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private Rectangle AboutStoreRect()
+        {
+            var c = ContentRect();
+            var b = AboutCheckRect();
+            int w = AboutBtnW;
+            int total = AboutHasNotes() ? w * 2 + AboutBtnGap : w;
+            return new Rectangle(c.X + (c.Width - total) / 2, b.Y, w, AboutRowH);
+        }
+
+        private Rectangle AboutNotesRect()
+        {
+            var s = AboutStoreRect();
+            return new Rectangle(s.Right + AboutBtnGap, s.Y, AboutBtnW, AboutRowH);
+        }
+
+        private void DrawAboutUpdate(Graphics g)
+        {
+            if (aboutCheckKind == 1)
+            {
+                // 按键行：前往商店 + 查看说明
+                var s = AboutStoreRect();
+                bool sh = hoverAboutStore;
+                Color sf = aboutPress == 2 ? Theme.AccentDown : (sh ? Theme.AccentHover : Theme.Accent);
+                using (var path = Ui.RoundRect(s, 11))
+                using (var fill = new SolidBrush(sf)) g.FillPath(fill, path);
+                TextRenderer.DrawText(g, "前往商店", aboutBtnFont, s, Theme.OnAccent,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                if (AboutHasNotes())
+                {
+                    var n = AboutNotesRect();
+                    bool nh = hoverAboutNotes;
+                    using (var path = Ui.RoundRect(n, 11))
+                    using (var fill = new SolidBrush(nh || aboutPress == 3 ? Theme.PillHover : Theme.PillBg)) g.FillPath(fill, path);
+                    using (var path = Ui.RoundRect(n, 11))
+                    using (var pen = new Pen(nh ? Theme.PillHoverBorder : Theme.PillBorder, 1f)) g.DrawPath(pen, path);
+                    TextRenderer.DrawText(g, "查看说明", aboutBtnFont, n, nh ? Theme.TextPri : Theme.TextSec,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                }
+            }
+            else
+            {
+                // 按键行：检查更新（胶囊底色/边框跟强调色走，悬停/按下时边框加深）
+                var b = AboutCheckRect();
+                bool hov = hoverAboutCheck && !aboutCheckBusy;
+                Color bg = Theme.SideSel;
+                Color bd = (!aboutCheckBusy && (aboutPress == 1 || hov)) ? Theme.AccentLine : Theme.SideSelLine;
+                using (var path = Ui.RoundRect(b, 11))
+                using (var fill = new SolidBrush(bg)) g.FillPath(fill, path);
+                using (var path = Ui.RoundRect(b, 11))
+                using (var pen = new Pen(bd, 1f)) g.DrawPath(pen, path);
+                if (aboutCheckBusy)
+                {
+                    // 「检查中」+ 右侧转圈；文字起点固定为「检查更新」的位置（前三个字原地不动），
+                    // 转圈在「文字右缘」与「胶囊右边框」之间的空当里横向居中
+                    string busyText = "检查中";
+                    var tsz = TextRenderer.MeasureText(busyText, aboutBtnFont, Size.Empty, TextFormatFlags.NoPadding);
+                    int sp = 9;
+                    // MeasureText 宽度含字形两侧留白，按实际字形宽度排版
+                    int inkW = tsz.Width - 6;
+                    int x0 = b.X + 7;
+                    TextRenderer.DrawText(g, busyText, aboutBtnFont,
+                        new Rectangle(x0 + 1, b.Y, tsz.Width + 1, b.Height), Theme.TextSec,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    // 转圈（宽 sp）在「文字墨迹右缘」与「胶囊右边框内缘」之间横向居中
+                    int textRight = x0 + inkW;
+                    int innerRight = b.Right - 1;
+                    int spinX = textRight + (innerRight - textRight - sp) / 2;
+                    var sr = new Rectangle(spinX, b.Y + (b.Height - sp) / 2, sp, sp);
+                    float ang = SystemInformation.UIEffectsEnabled ? (float)((Ui.NowMs() % 900) / 900.0 * 360.0) : -90f;
+                    using (var pen = new Pen(Theme.AccentInk, 1.4f))
+                    {
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        g.DrawArc(pen, sr.X + 1, sr.Y + 1, sr.Width - 2, sr.Height - 2, ang, 250f);
+                    }
+                }
+                else
+                {
+                    TextRenderer.DrawText(g, "检查更新", aboutBtnFont, b, Theme.AccentInk,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                }
+            }
+
+            // 状态行：发现新版本 / 已是最新 / 失败（与「已是最新版本」同一位置、同一字号，发现新版本同样用绿色）
+            string msg;
+            Color sc;
+            if (aboutCheckKind == 1 || aboutCheckKind == 2)
+            {
+                msg = aboutCheckMsg;
+                sc = Theme.Ok;
+            }
+            else if (aboutCheckKind == 3)
+            {
+                msg = aboutCheckMsg;
+                sc = Theme.Danger;
+            }
+            else if (!string.IsNullOrEmpty(aboutKnownLatest))
+            {
+                msg = "发现新版本 v" + aboutKnownLatest;
+                sc = Theme.Ok;
+            }
+            else return;
+            if (string.IsNullOrEmpty(msg)) return;
+            var st = AboutStatusRect();
+            TextRenderer.DrawText(g, msg, aboutSmallFont, st, sc,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        }
+
+        // 启动时读回上次已知的新版本：状态行显示「发现新版本」，按键行仍是「检查更新」
+        private void LoadAboutKnown()
+        {
+            aboutKnownLatest = "";
+            try
+            {
+                var d = ReadSettings();
+                string lv = J.S(d, "aboutLatest").Trim();
+                if (lv.Length > 0 && VersionNewer(lv, AppVersion())) aboutKnownLatest = lv;
+            }
+            catch { }
+        }
+
+        // 切页/关窗时只作废在途请求和交互态，不清结果（本次运行内的状态保留，重启才重置按键行）
+        private void ResetAboutCheck()
+        {
+            aboutCheckSeq++;
+            aboutCheckBusy = false;
+            hoverAboutCheck = false;
+            hoverAboutStore = false;
+            hoverAboutNotes = false;
+            aboutPress = 0;
+            if (aboutSpinTimer != null) aboutSpinTimer.Stop();
+        }
+
+        private void StartAboutCheck()
+        {
+            if (aboutCheckBusy) return;
+            aboutCheckBusy = true;
+            aboutCheckMsg = "";
+            aboutCheckKind = 0;
+            aboutCheckUrl = "";
+            aboutPress = 0;
+            int seq = ++aboutCheckSeq;
+            if (aboutSpinTimer != null) aboutSpinTimer.Start();
+            Invalidate();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err = null;
+                string latest = "";
+                string url = "";
+                bool hasNew = false;
+                try
+                {
+                    string text = AboutCheckPost();
+                    var js = new JavaScriptSerializer();
+                    js.MaxJsonLength = int.MaxValue;
+                    var d = js.DeserializeObject(text) as Dictionary<string, object>;
+                    if (d == null) throw new Exception("返回内容无法解析");
+                    if (d.ContainsKey("error") && d["error"] != null) throw new Exception(Convert.ToString(d["error"]));
+                    object[] updates = d.ContainsKey("updates") ? d["updates"] as object[] : null;
+                    if (updates != null)
+                    {
+                        foreach (var u in updates)
+                        {
+                            var row = u as Dictionary<string, object>;
+                            if (row == null || J.S(row, "id") != "whalelife-console") continue;
+                            string lv = J.S(row, "latestVersion").Trim();
+                            string lu = J.S(row, "url").Trim();
+                            if (lv.Length > 0 && VersionNewer(lv, AppVersion()))
+                            {
+                                hasNew = true;
+                                latest = lv;
+                                url = lu;
+                            }
+                            break;
+                        }
+                    }
+                }
+                catch (Exception ex) { err = AboutErrorText(ex); }
+                Ui.Invoke(this, delegate
+                {
+                    if (seq != aboutCheckSeq) return; // 切页/关窗后丢弃在途结果
+                    aboutCheckBusy = false;
+                    aboutPress = 0;
+                    if (aboutSpinTimer != null) aboutSpinTimer.Stop();
+                    if (err != null)
+                    {
+                        aboutCheckKind = 3;
+                        aboutCheckMsg = "检查更新失败：" + err;
+                    }
+                    else if (hasNew)
+                    {
+                        aboutCheckKind = 1;
+                        aboutCheckMsg = "发现新版本 v" + latest;
+                        aboutCheckUrl = url;
+                        aboutKnownLatest = latest;
+                        SaveAboutKnown(latest);
+                    }
+                    else
+                    {
+                        aboutCheckKind = 2;
+                        aboutCheckMsg = "已是最新版本 v" + AppVersion();
+                        aboutKnownLatest = "";
+                        SaveAboutKnown("");
+                    }
+                    Invalidate();
+                });
+            });
+        }
+
+        private void OpenPluginStore()
+        {
+            if (NavigateRequested != null) NavigateRequested("plugins");
+        }
+
+        private void OpenReleaseNotes()
+        {
+            string u = aboutCheckUrl ?? "";
+            if (!u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !u.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(u) { UseShellExecute = true }); }
+            catch { }
+        }
+
+        // 检查更新接口要去 GitHub 拉审核记录，慢时十几秒：单独用短超时的请求，不走 Api.Post 的 1800 秒
+        private class AboutShortWebClient : WebClient
+        {
+            protected override WebRequest GetWebRequest(Uri address)
+            {
+                var r = base.GetWebRequest(address);
+                var h = r as HttpWebRequest;
+                if (h != null) { h.Timeout = 15000; h.ReadWriteTimeout = 15000; }
+                return r;
+            }
+        }
+
+        private static string AboutCheckPost()
+        {
+            string url = Api.Base + "/api/plugin-updates/check";
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                using (var wc = new AboutShortWebClient())
+                {
+                    wc.Encoding = Encoding.UTF8;
+                    wc.Proxy = null;
+                    string ck = Api.CookieHeader();
+                    if (!string.IsNullOrEmpty(ck)) wc.Headers[HttpRequestHeader.Cookie] = ck;
+                    wc.Headers[HttpRequestHeader.ContentType] = "application/json; charset=utf-8";
+                    try { return wc.UploadString(url, "POST", "{}"); }
+                    catch (WebException ex)
+                    {
+                        var r = ex.Response as HttpWebResponse;
+                        if (r != null && (int)r.StatusCode == 401 && attempt == 0)
+                        {
+                            string ck2 = null;
+                            try { ck2 = Api.Login(); } catch { ck2 = null; }
+                            if (!string.IsNullOrEmpty(ck2)) continue;
+                            throw new Exception("登录已失效，请重新打开设置后再试");
+                        }
+                        string body = null;
+                        try
+                        {
+                            if (ex.Response != null)
+                                using (var sr = new StreamReader(ex.Response.GetResponseStream(), Encoding.UTF8)) body = sr.ReadToEnd();
+                        }
+                        catch { }
+                        string msg = AboutServerError(body);
+                        if (!string.IsNullOrEmpty(msg)) throw new Exception(msg);
+                        throw;
+                    }
+                }
+            }
+            throw new Exception("登录已失效，请重新打开设置后再试");
+        }
+
+        private static string AboutServerError(string body)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            try
+            {
+                var d = new JavaScriptSerializer().DeserializeObject(body) as Dictionary<string, object>;
+                if (d != null && d.ContainsKey("error") && d["error"] != null) return Convert.ToString(d["error"]);
+            }
+            catch { }
+            return null;
+        }
+
+        private static string AboutErrorText(Exception ex)
+        {
+            var we = ex as WebException;
+            if (we != null)
+            {
+                if (we.Status == WebExceptionStatus.Timeout) return "请求超时（15 秒），请检查网络后重试";
+                if (we.Status == WebExceptionStatus.ConnectFailure) return "无法连接本机服务，请确认 WhaleLife 正在运行";
+                if (we.Status == WebExceptionStatus.NameResolutionFailure || we.Status == WebExceptionStatus.TrustFailure || we.Status == WebExceptionStatus.SecureChannelFailure)
+                    return "网络不可用，请检查网络后重试";
+                var r = we.Response as HttpWebResponse;
+                if (r != null) return "服务返回 HTTP " + (int)r.StatusCode;
+                return string.IsNullOrEmpty(we.Message) ? "网络请求失败" : we.Message;
+            }
+            if (ex is System.Net.Sockets.SocketException) return "网络不可用，请检查网络后重试";
+            return string.IsNullOrEmpty(ex.Message) ? "未知错误" : ex.Message;
+        }
+
+        private static int[] ParseVer(string v)
+        {
+            if (string.IsNullOrEmpty(v)) return null;
+            string s = v.Trim();
+            if (s.StartsWith("v") || s.StartsWith("V")) s = s.Substring(1);
+            int cut = s.IndexOfAny(new char[] { '-', '+', ' ' });
+            if (cut >= 0) s = s.Substring(0, cut);
+            if (s.Length == 0) return null;
+            string[] parts = s.Split('.');
+            var nums = new int[parts.Length];
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int n;
+                if (!int.TryParse(parts[i], out n)) return null;
+                nums[i] = n;
+            }
+            return nums;
+        }
+
+        // 只认 latest 比当前新；本地版本可能比商店收录的新，不能提示降级
+        private static bool VersionNewer(string latest, string current)
+        {
+            int[] a = ParseVer(latest), b = ParseVer(current);
+            if (a == null || b == null) return false;
+            int len = Math.Max(a.Length, b.Length);
+            for (int i = 0; i < len; i++)
+            {
+                int x = i < a.Length ? a[i] : 0;
+                int y = i < b.Length ? b[i] : 0;
+                if (x != y) return x > y;
+            }
+            return false;
         }
 
         private void DrawClose(Graphics g)
@@ -11556,9 +12375,19 @@ namespace HalcyonDesktop
             // 键盘焦点环：仅在无下拉展开、且焦点项在可视区内时绘制
             if (kbdFocus >= 0 && kbdFocus < FocusCount() && !openStartPage && !openFontMenu && openSetting < 0)
             {
-                var fr = FocusRect(kbdFocus);
-                bool visible = active == 0 ? GeneralClipRect().Contains(fr) : !fr.IsEmpty;
-                if (visible) DrawFocusRing(g, fr);
+                if (active == 1 && kbdFocus == AccentFocusIndex())
+                {
+                    // 强调色轮盘：焦点直接描在中间选中胶囊上（同一圈加粗），不再往外套第二层框
+                    var sr = AccentWheelSlotRect();
+                    using (var path = Ui.RoundRect(sr, 14))
+                    using (var pen = new Pen(Theme.AccentLine, 2.2f)) g.DrawPath(pen, path);
+                }
+                else
+                {
+                    var fr = FocusRect(kbdFocus);
+                    bool visible = active == 0 ? GeneralClipRect().Contains(fr) : !fr.IsEmpty;
+                    if (visible) DrawFocusRing(g, fr);
+                }
             }
             DrawClose(g);
         }
@@ -11603,6 +12432,23 @@ namespace HalcyonDesktop
             Focus();
             // 键盘焦点框只在按 Tab 用键盘操作时显示：鼠标一操作就收起
             if (kbdFocus >= 0) { kbdFocus = -1; Invalidate(); }
+            if (e.Button == MouseButtons.Left && active == 3)
+            {
+                int press = 0;
+                if (aboutCheckKind == 1)
+                {
+                    if (AboutStoreRect().Contains(e.Location)) press = 2;
+                    else if (AboutHasNotes() && AboutNotesRect().Contains(e.Location)) press = 3;
+                }
+                else if (!aboutCheckBusy && AboutCheckRect().Contains(e.Location)) press = 1;
+                if (press != aboutPress) { aboutPress = press; Invalidate(); }
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (aboutPress != 0) { aboutPress = 0; Invalidate(); }
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -11612,6 +12458,7 @@ namespace HalcyonDesktop
             bool hc = false, hst = false, hss = false, hsr = false;
             int hfs = -1, hsm = -1, hac = -1, hco = -1, hfm = -1, hbe = -1;
             bool has = false, hssel = false, hlaunch = false, hend = false, hfsel = false, hcov = false;
+            bool hck = false, hsb = false, hnb = false;
             var p = PanelRect();
             if (openStartPage)
             {
@@ -11678,7 +12525,7 @@ namespace HalcyonDesktop
                     if (ha < 0)
                     {
                         for (int i = 0; i < accentValues.Length; i++)
-                            if (AccentChipRect(i).Contains(e.Location)) { hac = i; break; }
+                            if (AccentWheelItemRect(i).Contains(e.Location)) { hac = i; break; }
                     }
                     if (ha < 0 && hac < 0)
                     {
@@ -11704,13 +12551,23 @@ namespace HalcyonDesktop
                     for (int i = 0; i < 3; i++)
                         if (SettingRowRect(i).Contains(e.Location)) { hs = i; break; }
                 }
+                if (hn < 0 && active == 3)
+                {
+                    if (aboutCheckKind == 1)
+                    {
+                        if (AboutStoreRect().Contains(e.Location)) hsb = true;
+                        else if (AboutHasNotes() && AboutNotesRect().Contains(e.Location)) hnb = true;
+                    }
+                    else if (!aboutCheckBusy && AboutCheckRect().Contains(e.Location)) hck = true;
+                }
             }
             if (hn != hoverNav || ha != hoverApp || hr != hoverRow || hs != hoverSetting || hm != hoverMenu || hc != hoverClose ||
                 hst != hoverSegToggle || hss != hoverSegSave || hsr != hoverSegReset ||
                 hfs != hoverFontStep || hsm != hoverStartMenu || hssel != hoverStartSelect ||
                 hfsel != hoverFontSelect || hfm != hoverFontMenu ||
                 has != hoverAutoStart || hlaunch != hoverLaunchTrunk || hac != hoverAccent || hco != hoverCloseOpt || hend != hoverEndTrunk ||
-                hcov != hoverOverrideDsh || hbe != hoverBusyOpt)
+                hcov != hoverOverrideDsh || hbe != hoverBusyOpt ||
+                hck != hoverAboutCheck || hsb != hoverAboutStore || hnb != hoverAboutNotes)
             {
                 hoverNav = hn;
                 hoverApp = ha;
@@ -11733,8 +12590,12 @@ namespace HalcyonDesktop
                 hoverAccent = hac;
                 hoverCloseOpt = hco;
                 hoverBusyOpt = hbe;
+                hoverAboutCheck = hck;
+                hoverAboutStore = hsb;
+                hoverAboutNotes = hnb;
                 Cursor = (hn >= 0 || ha >= 0 || hr >= 0 || hs >= 0 || hm >= 0 || hc || hst || hss || hsr ||
-                          hfs >= 0 || hsm >= 0 || hssel || hfsel || hfm >= 0 || has || hlaunch || hend || hcov || hac >= 0 || hco >= 0 || hbe >= 0) ? Cursors.Hand : Cursors.Default;
+                          hfs >= 0 || hsm >= 0 || hssel || hfsel || hfm >= 0 || has || hlaunch || hend || hcov || hac >= 0 || hco >= 0 || hbe >= 0 ||
+                          hck || hsb || hnb) ? Cursors.Hand : Cursors.Default;
                 Invalidate();
             }
         }
@@ -11745,7 +12606,8 @@ namespace HalcyonDesktop
             if (hoverNav != -1 || hoverApp != -1 || hoverRow != -1 || hoverSetting != -1 || hoverMenu != -1 || hoverClose ||
                 hoverSegToggle || hoverSegSave || hoverSegReset ||
                 hoverFontStep != -1 || hoverStartMenu != -1 || hoverStartSelect || hoverFontSelect || hoverFontMenu != -1 ||
-                hoverAutoStart || hoverLaunchTrunk || hoverEndTrunk || hoverOverrideDsh || hoverAccent != -1 || hoverCloseOpt != -1 || hoverBusyOpt != -1)
+                hoverAutoStart || hoverLaunchTrunk || hoverEndTrunk || hoverOverrideDsh || hoverAccent != -1 || hoverCloseOpt != -1 || hoverBusyOpt != -1 ||
+                hoverAboutCheck || hoverAboutStore || hoverAboutNotes || aboutPress != 0)
             {
                 hoverNav = -1;
                 hoverApp = -1;
@@ -11768,6 +12630,10 @@ namespace HalcyonDesktop
                 hoverAccent = -1;
                 hoverCloseOpt = -1;
                 hoverBusyOpt = -1;
+                hoverAboutCheck = false;
+                hoverAboutStore = false;
+                hoverAboutNotes = false;
+                aboutPress = 0;
                 Cursor = Cursors.Default;
                 Invalidate();
             }
@@ -11907,11 +12773,23 @@ namespace HalcyonDesktop
                         hoverBusyOpt = -1;
                         kbdFocus = -1;
                         generalScroll = 0;
+                        ResetAboutCheck();
                         LayoutSegControls();
                         Invalidate();
                     }
                     return;
                 }
+            }
+            if (active == 3)
+            {
+                if (aboutCheckKind == 1)
+                {
+                    if (AboutStoreRect().Contains(e.Location)) { OpenPluginStore(); return; }
+                    if (AboutHasNotes() && AboutNotesRect().Contains(e.Location)) { OpenReleaseNotes(); return; }
+                    return;
+                }
+                if (AboutCheckRect().Contains(e.Location)) { StartAboutCheck(); return; }
+                return;
             }
             if (active == 0)
             {
@@ -11956,9 +12834,11 @@ namespace HalcyonDesktop
                 }
                 for (int i = 0; i < accentValues.Length; i++)
                 {
-                    if (AccentChipRect(i).Contains(e.Location))
+                    if (AccentWheelItemRect(i).Contains(e.Location))
                     {
-                        SetAccent(accentValues[i]);
+                        int t = accentWheelTarget == AccentWheelNone ? AccentWheelIndex(accent) : accentWheelTarget;
+                        float d = AccentWheelOffset(i, t);
+                        ScrollAccentWheelTo(t + (int)Math.Round(d));
                         return;
                     }
                 }
@@ -12037,6 +12917,20 @@ namespace HalcyonDesktop
 
         private void SetAccent(string id)
         {
+            int n = accentValues.Length;
+            int idx = AccentWheelIndex(id);
+            int t = accentWheelTarget == AccentWheelNone ? idx : accentWheelTarget;
+            int cur = AccentWheelWrap(t);
+            if (cur != idx)
+            {
+                // 未经 ScrollAccentWheelTo 直接改强调色时，轮盘直接归位到该项
+                int d = idx - cur;
+                if (d > n / 2) d -= n;
+                if (d < -(n / 2)) d += n;
+                accentWheelTarget = t + d;
+                accentWheelPos = accentWheelTarget;
+                if (accentWheelTimer != null) accentWheelTimer.Stop();
+            }
             if (accent == id && Theme.AccentPreference == id) return;
             accent = id;
             Theme.SetAccent(id, true);
@@ -12136,6 +13030,13 @@ namespace HalcyonDesktop
 
         public bool WheelAt(Point clientPoint, int delta)
         {
+            if (active == 1 && AccentRowRect().Contains(clientPoint))
+            {
+                int wpx = WheelUtil.Px(delta, 56, ref wheelCarry);
+                if (wpx == 0) return true;
+                StepAccentWheel(wpx > 0 ? -1 : 1);
+                return true;
+            }
             if (active != 0) return false;
             int max = GeneralMaxScroll();
             if (max <= 0) return false;
@@ -12165,6 +13066,7 @@ namespace HalcyonDesktop
             if (segCleanupBox != null) { segCleanupBox.BackColor = Theme.InputDeep; segCleanupBox.ForeColor = Theme.TextPri; }
             appearance = Theme.Preference;
             accent = Theme.AccentPreference;
+            if (accentWheelTimer == null || !accentWheelTimer.Enabled) SyncAccentWheel();
             BusyEnter = LoadBusyEnter();
             LayoutSegControls();
             Invalidate();
@@ -12315,6 +13217,12 @@ namespace HalcyonDesktop
                 if (active == 0 && kbdFocus == 6 && (k == Keys.Left || k == Keys.Right))
                 {
                     SetBusyEnter(k == Keys.Right ? "steer" : "queue");
+                    return true;
+                }
+                if (active == 1 && kbdFocus == AccentFocusIndex() &&
+                    (k == Keys.Left || k == Keys.Right || k == Keys.Up || k == Keys.Down))
+                {
+                    StepAccentWheel((k == Keys.Right || k == Keys.Down) ? 1 : -1);
                     return true;
                 }
                 if (FocusIsDropdown(kbdFocus))
@@ -13259,6 +14167,11 @@ namespace HalcyonDesktop
                                 imgSig.Append(mid).Append('=').Append(imgs != null ? imgs.Count : 0).Append(';');
                             }
                             if (role == "user" && ed.ContainsKey("steered") && ed["steered"] is bool && (bool)ed["steered"]) ev.steered = true;
+                            if (role == "assistant" && ed.ContainsKey("interrupted") && ed["interrupted"] is bool && (bool)ed["interrupted"])
+                            {
+                                ev.interrupted = true;
+                                ev.interruptReason = ed.ContainsKey("interrupt_reason") && ed["interrupt_reason"] is string ? (string)ed["interrupt_reason"] : "";
+                            }
                             var tr = J.ObjF(ed, "trace");
                             if (tr != null)
                             {
@@ -14094,23 +15007,13 @@ namespace HalcyonDesktop
             {
                 bool light = Theme.IsLight;
                 Color a = Theme.Accent, a2 = Theme.AccentHover, ink = Theme.AccentInk;
-                Color soft, softLine, softHover, softText;
-                if (light)
-                {
-                    soft = Ui.Mix(Color.White, a, 0.12f);
-                    softLine = Ui.Mix(Color.White, a, 0.32f);
-                    softHover = Ui.Mix(Color.White, a, 0.20f);
-                    softText = ink;
-                }
-                else
-                {
-                    soft = Ui.Mix(Theme.WinBg, a, 0.18f);
-                    softLine = Ui.Mix(Theme.WinBg, a, 0.40f);
-                    softHover = Ui.Mix(Theme.WinBg, a, 0.30f);
-                    softText = Ui.Mix(ink, Color.White, 0.18f);
-                }
-                string hs = Theme.Hex(a), hs2 = Theme.Hex(a2), hink = Theme.Hex(ink);
-                string hsoft = Theme.Hex(soft), hsoftLine = Theme.Hex(softLine), hsoftHover = Theme.Hex(softHover), hsoftText = Theme.Hex(softText);
+                // 一律用原值加透明度，深浅两套主题各一组透明度，不再另算变体色
+                Color soft = light ? Theme.WithAlphaPub(a, 0.12f) : Theme.WithAlphaPub(a, 0.18f);
+                Color softLine = light ? Theme.WithAlphaPub(a, 0.32f) : Theme.WithAlphaPub(a, 0.40f);
+                Color softHover = light ? Theme.WithAlphaPub(a, 0.20f) : Theme.WithAlphaPub(a, 0.30f);
+                Color softText = ink;
+                string hs = Theme.Hex(a), hs2 = Theme.Rgba(a2), hink = Theme.Hex(ink);
+                string hsoft = Theme.Rgba(soft), hsoftLine = Theme.Rgba(softLine), hsoftHover = Theme.Rgba(softHover), hsoftText = Theme.Hex(softText);
                 string f1 = "rgba(" + a.R + "," + a.G + "," + a.B + ",.16)";
                 string f2 = "rgba(" + a.R + "," + a.G + "," + a.B + ",.25)";
                 string ink14 = "rgba(" + ink.R + "," + ink.G + "," + ink.B + ",.14)";
@@ -14133,7 +15036,7 @@ namespace HalcyonDesktop
                         + ".seg{background:#eeeef0!important}.seg button:hover{background:#e2e2e5!important}"
                         + ".btn{background:#f4f4f5!important;border-color:#dedee1!important}"
                         + ".btn:hover{background:#ececee!important;border-color:#cfcfd3!important}"
-                        + ".btn.primary{background:" + hs + "!important;border-color:" + hs + "!important;color:#fff!important}"
+                        + ".btn.primary{background:" + hs + "!important;border-color:" + hs + "!important;color:" + Theme.Hex(Theme.OnAccent) + "!important}"
                         + ".btn.primary:hover{background:" + hs2 + "!important;border-color:" + hs2 + "!important}"
                         + ".btn.tonal{background:" + hsoft + "!important;border-color:transparent!important;color:" + hink + "!important}"
                         + ".btn.tonal:hover{background:" + hsoftHover + "!important}"
@@ -14622,6 +15525,14 @@ namespace HalcyonDesktop
             settingsPage.MessageFontChanged += delegate(string fam) { chatPage.chat.SetMessageFont(fam); };
             settingsPage.OverrideDshAiFontChanged += delegate(bool on) { chatPage.chat.SetOverrideDshAiFont(on); };
             settingsPage.BusyEnterChanged += delegate(string v) { chatPage.SetBusyEnter(v); };
+            // 关于页「前往插件商店」：先关设置浮层，再切到插件管理页并同步侧栏选中态
+            settingsPage.NavigateRequested += delegate(string key)
+            {
+                if (key != "plugins" && key != "bindings" && key != "models" && key != "logs" && key != "persona" && key != "chat") return;
+                settingsPage.CloseOverlay();
+                if (nav != null) nav.Select(key, false);
+                ShowPage(key);
+            };
 
             contentHost.Controls.Add(chatPage);
             contentHost.Controls.Add(webPage);

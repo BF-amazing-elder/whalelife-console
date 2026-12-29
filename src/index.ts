@@ -45,6 +45,7 @@ export async function apply(ctx: Context) {
     startedAt: number;
     firstChunkAt?: number;
     lastChunkAt?: number;
+    round?: number;
     chunks?: Array<{ text: string; at: number }>;
     archive?: { path: string; size: number; rows: any[] };
   };
@@ -53,9 +54,9 @@ export async function apply(ctx: Context) {
   // 正在思考的正文：主干 onReasoning 增量只在内存里攒，回合结束存进插件自己的 data/reasoning.json
   // （不进 WL 会话事件、消息或记忆；只为桌面端「深度思考中」可展开查看）
   // segs：按模型调用轮次切分的思考段（每次工具调用结束、主干进入下一轮 llm.chat 时开启新段）；
-  // needBreak 由主干 tool/called 事件置位，steerBreak 由插话置位用于「无工具直接续跑」时按停顿切分
+  // needBreak 由主干 tool/called 事件置位；steerAfterRound 记录插话发生时所在轮次，下一轮开始时收尾上一轮回复与思考段
   type ReasonSeg = { text: string; start: number; end: number; round?: number };
-  type LiveReason = { text: string; start: number; segs: ReasonSeg[]; needBreak: boolean; steerBreak: boolean; lastChunkAt: number };
+  type LiveReason = { text: string; start: number; segs: ReasonSeg[]; needBreak: boolean; steerAfterRound?: number; turnStartRound?: number; lastChunkAt: number };
   const reasoningLive = new Map<string, LiveReason>();
   // 临时工具仅内存展示信息（主干补丁 21 在 tool/called 事件里附带 display：参数 + 结果）：
   // 只存在插件进程内存里，不落盘；WL 重启后旧回合退回只剩回执。按临时 id 与档案 call 前缀各存一份方便查。
@@ -147,6 +148,9 @@ export async function apply(ctx: Context) {
   // 本轮还在跑时又来的句子：排着，等这一轮收尾就依次发出去
   type QueueItem = { id: string; text: string; images: any[] };
   const queued = new Map<string, QueueItem[]>();
+  // 运行中插话已被主干接受、但还没落进会话记录的本地暂存：按会话存，等落盘行出现后去重移除
+  type PendingSteer = { mid: string; text: string; ts: string };
+  const pendingSteers = new Map<string, PendingSteer[]>();
   const enqueue = (sessionId: string, text: string, images: any[]) => {
     const q = queued.get(sessionId) || [];
     q.push({ id: 'q_' + randomUUID().slice(0, 12), text, images });
@@ -314,20 +318,125 @@ export async function apply(ctx: Context) {
     return reasonWriting;
   };
 
+  // 被中断（停止生成/出错）的轮次：主干不落盘回复也不留过程记录，插件自己存一份半截正文 + 思考段 + 工具进度，
+  // /api/messages 补一条带 interrupted 标记的助手事件，对话页才能看到这轮已经做到哪
+  type InterruptedRec = {
+    id: string; session: string; msgId: string; start: number; end: number;
+    reason: 'aborted' | 'error'; error?: string; text: string; textStart?: number;
+    reasoning?: string; parts?: Array<{ text: string; start: number; end: number }>; steps?: any[];
+  };
+  const interruptedFile = join(dataDir, 'interrupted.json');
+  let interruptedStore: InterruptedRec[] | null = null;
+  let interruptedLoading: Promise<InterruptedRec[]> | null = null;
+  const loadInterrupted = async (): Promise<InterruptedRec[]> => {
+    if (interruptedStore) return interruptedStore;
+    if (!interruptedLoading) {
+      interruptedLoading = (async () => {
+        try {
+          const arr = JSON.parse(await readFile(interruptedFile, 'utf8'));
+          interruptedStore = Array.isArray(arr) ? arr.filter((x: any) => x && typeof x.session === 'string' && typeof x.id === 'string') : [];
+        } catch { interruptedStore = []; }
+        return interruptedStore;
+      })();
+    }
+    return interruptedLoading;
+  };
+  let interruptedWriting: Promise<void> = Promise.resolve();
+  const saveInterrupted = (rec: InterruptedRec) => {
+    interruptedWriting = interruptedWriting.then(async () => {
+      const list = await loadInterrupted();
+      const i = list.findIndex((x) => x.id === rec.id);
+      if (i >= 0) list[i] = rec; else list.push(rec);
+      while (list.length > 300) list.shift();
+      await mkdir(dataDir, { recursive: true });
+      await writeFile(interruptedFile, JSON.stringify(list), 'utf8');
+    }).catch(() => {});
+    return interruptedWriting;
+  };
+  // 让模型下一轮也记得被中断那一轮做到哪：把中断进度写成主干的会话背景（plugin_context，主干会把它作为资料放进模型上下文，
+  // 不冒充用户发言也不显示成正常回复），下次用户再说话时模型能看到上一轮被停止前的思考、半截回复与工具进度
+  const clipText = (s: string, max: number, keepTail = false) => {
+    const t = String(s || '');
+    if (t.length <= max) return t;
+    return keepTail ? '…' + t.slice(t.length - max) : t.slice(0, max) + '…';
+  };
+  const resolveRunPersona = async (sessionId: string, msgId: string): Promise<string> => {
+    try {
+      const rows = await ctx.memory.readSession(sessionId, 100) as any[];
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i];
+        if (r && r.role === 'user' && r.external_message_id === msgId && r.persona_id) return String(r.persona_id);
+      }
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i];
+        if (r && r.persona_id && (r.role === 'user' || r.role === 'assistant')) return String(r.persona_id);
+      }
+    } catch { /* 读不到会话行时回退当前人格 */ }
+    try {
+      const cur = (ctx.sessions as any).currentPersona;
+      if (typeof cur === 'function') {
+        const p = await cur.call(ctx.sessions);
+        if (p) return String(p);
+      }
+    } catch { /* 当前人格也拿不到就放弃写入 */ }
+    return '';
+  };
+  const saveInterruptedContext = async (sessionId: string, msgId: string, userText: string, o: { aborted: boolean; error: string; partial: string; reasoning: string; steps: any[]; at: number }) => {
+    try {
+      const sessions: any = ctx.sessions;
+      if (typeof sessions.appendContext !== 'function') return;
+      const persona = await resolveRunPersona(sessionId, msgId);
+      if (!persona) return;
+      const parts: string[] = [];
+      const why = o.aborted ? '被用户停止' : '因出错中断' + (o.error ? '（' + clipText(o.error, 200) + '）' : '');
+      parts.push('【上一轮被中断的进度】上一轮在生成过程中' + why + '，没有保存成正式回复。以下内容是停止前已经产生的进度，供你了解自己上次做到哪一步、继续做时参考；这不是用户的新消息。');
+      const ut = String(userText || '').trim();
+      if (ut) parts.push('用户当时的消息：\n' + clipText(ut, 4000));
+      const partial = String(o.partial || '').trim();
+      if (partial) parts.push('已生成但未发完的回复：\n' + clipText(partial, 16000));
+      const rtxt = String(o.reasoning || '').trim();
+      if (rtxt) parts.push('中断前的思考过程：\n' + clipText(rtxt, 8000, true));
+      const steps = Array.isArray(o.steps) ? o.steps : [];
+      if (steps.length) {
+        const lines: string[] = [];
+        for (const st of steps.slice(-24)) {
+          if (!st) continue;
+          const name = String(st.name || st.label || 'tool');
+          const stt = String(st.status || (st.ok ? 'ok' : 'fail'));
+          const args = st.args ? clipText(String(st.args).replace(/\s+/g, ' '), 300) : '';
+          const out = st.output ? clipText(String(st.output).replace(/\s+/g, ' '), 400) : (st.detail ? clipText(String(st.detail).replace(/\s+/g, ' '), 300) : '');
+          lines.push('- [' + stt + '] ' + name + (args ? ' ' + args : '') + (out ? ' → ' + out : ''));
+        }
+        if (lines.length) parts.push('中断前已执行的工具步骤：\n' + clipText(lines.join('\n'), 12000));
+      }
+      await sessions.appendContext({
+        sessionId, persona, key: 'interrupted:' + msgId, parts, author: 'plugin', occurred_at: new Date(o.at).toISOString(),
+      });
+    } catch { /* 会话背景写入失败不影响收尾 */ }
+  };
+
   // 会话列表：除了 id/name，再补上标题、来源（QQ/网页等）、最后一条消息摘要，方便桌面端切换查看别的前端产生的历史
   // 工具前过程正文段存档（与 reasoning.json 同样思路）：只写插件自己的 data/interim-texts.json，
   // 不进 WL 会话事件/记忆/模型上下文，重启 WL 或重开 Halcyon 后仍能按原时间位置挂回。
   type InterimRec = { session: string; start: number; end: number; text: string };
   const interimFile = join(dataDir, 'interim-texts.json');
   let interimStore: InterimRec[] | null = null;
+  let interimLoading: Promise<InterimRec[]> | null = null;
   let interimWriting: Promise<void> = Promise.resolve();
+  // 并发首次加载共用同一个 Promise，避免两处同时 readFile 后各自建数组、后到的把先写进去的记录覆盖掉
   const loadInterim = async (): Promise<InterimRec[]> => {
     if (interimStore) return interimStore;
-    try {
-      const arr = JSON.parse(await readFile(interimFile, 'utf8'));
-      interimStore = Array.isArray(arr) ? arr.filter((x: any) => x && typeof x.session === 'string' && typeof x.text === 'string') : [];
-    } catch { interimStore = []; }
-    return interimStore;
+    if (!interimLoading)
+    {
+      interimLoading = (async () => {
+        try {
+          const arr = JSON.parse(await readFile(interimFile, 'utf8'));
+          interimStore = Array.isArray(arr) ? arr.filter((x: any) => x && typeof x.session === 'string' && typeof x.text === 'string') : [];
+        } catch { interimStore = []; }
+        return interimStore;
+      })();
+    }
+    return interimLoading;
   };
   const saveInterim = (rec: InterimRec) => {
     interimWriting = interimWriting.then(async () => {
@@ -679,13 +788,16 @@ export async function apply(ctx: Context) {
     const pickInterim = (turnStartTs: string | null, replyTs: string): Array<{ text: string; ts: string }> | undefined => {
       const t = Date.parse(replyTs || '');
       if (!Number.isFinite(t)) return undefined;
-      const startFloor = turnStartTs && Number.isFinite(Date.parse(turnStartTs)) ? Date.parse(turnStartTs) - 5000 : t - 120000;
+      // 本回合的过程段必须从本回合起点（用户提问落盘时刻，或同回合上一条回复落盘时刻）之后才开始流出
+      const startFloor = turnStartTs && Number.isFinite(Date.parse(turnStartTs)) ? Date.parse(turnStartTs) : t - 120000;
       const hit: InterimRec[] = [];
       for (let i = 0; i < interims.length; i++) {
         if (usedInterim.has(i)) continue;
         const r = interims[i];
         if (r.session !== sessionId) continue;
         if (r.end > t + 2000 || r.start < startFloor || r.end < startFloor) continue;
+        // 过程段必须在该条回复落盘之前就开始流出，否则会把下一回合（2 秒内新起一轮并插话）的过程段错挂到上一条回复上
+        if (r.start > t + 50) continue;
         usedInterim.add(i);
         hit.push(r);
       }
@@ -705,7 +817,8 @@ export async function apply(ctx: Context) {
         if (usedReasons.has(i)) continue;
         const r = reasons[i];
         if (r.session !== sessionId) continue;
-        if (r.start > t + 1500) continue; // 之后才开始的思考不算这条更早的回复
+        // 思考必须先于这条回复落盘开始，避免把下一轮插话后的思考错配给上一轮（连续插话时间很近时尤其需要）
+        if (r.start > t + 500) continue;
         if (r.end < t - 30000) continue;
         const d = Math.abs(r.end - t);
         if (d <= bestD) { bestD = d; best = i; }
@@ -785,9 +898,10 @@ export async function apply(ctx: Context) {
   };
   const summarizeArchive = (rows: any[]) => {
     let round = 0, startedAt = 0, finished = false;
-    let seenModel = false, sinceModelHasTool = false, noToolRetryAt = 0;
+    let seenModel = false, sinceModelHasTool = false, sinceModelHasFinalReply = false, noToolRetryAt = 0;
     let lastRow: any = null;
     let lastModelResult: any = null;
+    const modelResults: any[] = [];
     const tools: any[] = [];
     const byCall = new Map<string, any>();
     for (const row of rows) {
@@ -797,13 +911,18 @@ export async function apply(ctx: Context) {
       const tsMs = typeof row.ts === 'string' ? Date.parse(row.ts) : NaN;
       if (row.kind === 'start') startedAt = Number.isFinite(tsMs) ? tsMs : 0;
       else if (row.kind === 'model_start') {
-        if (seenModel && !sinceModelHasTool && Number.isFinite(tsMs)) noToolRetryAt = tsMs;
+        // 真正的无工具重试：上一次 model_start 之后既没有工具也没有正常结束的最终回复；
+        // 插话续答会先有一条 final_reply=true 的 model_result，不算重试
+        if (seenModel && !sinceModelHasTool && !sinceModelHasFinalReply && Number.isFinite(tsMs)) noToolRetryAt = tsMs;
         seenModel = true;
         sinceModelHasTool = false;
+        sinceModelHasFinalReply = false;
         round = Number(d.round) || round + 1;
       }
       else if (row.kind === 'model_result') {
         lastModelResult = { round: d.round, elapsed: Number(d.elapsed_ms) || 0, toolCalls: Number(d.tool_calls) || 0, finalReply: d.final_reply === true, ts: row.ts };
+        modelResults.push(lastModelResult);
+        if (lastModelResult.finalReply) sinceModelHasFinalReply = true;
       } else if (row.kind === 'tool_start') {
         sinceModelHasTool = true;
         const name = String(d.tool || 'tool');
@@ -838,7 +957,55 @@ export async function apply(ctx: Context) {
         finished = true;
       }
     }
-    return { round, startedAt, finished, lastRow, lastModelResult, tools, noToolRetryAt };
+    return { round, startedAt, finished, lastRow, lastModelResult, modelResults, tools, noToolRetryAt };
+  };
+  // 插话后主干进入下一轮（补丁 22：插话前的最终回复保留为正式 assistant 消息）：
+  // 把上一轮已落盘的回复与思考段收尾，实时态切到新一轮，避免两轮文字/思考混在一起。
+  const finishSteerRound = async (sessionId: string, info: LiveRun, sum: ReturnType<typeof summarizeArchive>) => {
+    const rl = reasoningLive.get(sessionId);
+    if (!rl || rl.steerAfterRound === undefined || sum.round <= rl.steerAfterRound) return;
+    const prev = sum.modelResults.find((r) => r.round === rl.steerAfterRound);
+    const prevTs = prev && typeof prev.ts === 'string' ? Date.parse(prev.ts) : NaN;
+    const cutMs = Number.isFinite(prevTs) ? prevTs : Date.now();
+    // 只有上一轮是最终回复（已落盘）才拆；工具轮沿用 tool/called 的过程段逻辑
+    if (prev && prev.finalReply) {
+      const chunks = info.chunks || [];
+      const before = chunks.filter((c) => c.at < cutMs);
+      const after = chunks.filter((c) => c.at >= cutMs);
+      if (before.length) {
+        const prevText = before.map((c) => c.text).join('');
+        if (prevText.trim()) saveReplyStart({ session: sessionId, at: before[0].at, end: cutMs });
+      }
+      info.chunks = after;
+      info.firstChunkAt = after.length ? after[0].at : undefined;
+      info.lastChunkAt = after.length ? after[after.length - 1].at : undefined;
+      live.set(sessionId, after.map((c) => c.text).join(''));
+      const cutRound = rl.steerAfterRound;
+      const beforeSegs = rl.segs.filter((s) => (s.round ?? 0) <= cutRound);
+      const afterSegs = rl.segs.filter((s) => (s.round ?? 0) > cutRound);
+      const parts = beforeSegs.map((s) => ({ text: s.text.trim(), start: s.start, end: s.end })).filter((p) => p.text);
+      const txt = parts.map((p) => p.text).join('\n\n');
+      if (txt) await saveReason({ session: sessionId, start: beforeSegs[0].start, end: cutMs,
+        ms: Math.max(0, cutMs - beforeSegs[0].start), text: txt, parts });
+      rl.segs = afterSegs;
+      rl.text = afterSegs.map((s) => s.text).join('\n\n');
+      rl.start = afterSegs.length ? afterSegs[0].start : Date.now();
+      rl.needBreak = false;
+    }
+    rl.steerAfterRound = undefined;
+    rl.turnStartRound = sum.round;
+  };
+  // 在拼装会话消息之前先把插话轮次收尾（否则 decorate 先跑，拿不到上一轮的 reply_ts 与思考记录）
+  const syncSteerBoundary = async (sessionId: string) => {
+    const ri = liveRuns.get(sessionId);
+    const rl = reasoningLive.get(sessionId);
+    if (!ri || !rl || rl.steerAfterRound === undefined) return;
+    try {
+      const rows = await readLiveArchive(sessionId, ri);
+      const sum = summarizeArchive(rows);
+      await finishSteerRound(sessionId, ri, sum);
+      if (sum.round > 0) ri.round = sum.round;
+    } catch { /* 档案读取失败不影响展示 */ }
   };
   const livePhrase = (name: string): string => {
     const n = String(name || '').toLowerCase();
@@ -911,6 +1078,12 @@ export async function apply(ctx: Context) {
       // 主干 tryFinish() 失败丢弃重说时渠道层没有 reset 回调；执行档案里连续两次 model_start 之间无 tool_start
       // 即为无工具重说/重试，按新请求的时间戳滤掉作废正文，只留重说后的 chunk。
       const riLive = liveRuns.get(sessionId);
+      const rlLive = reasoningLive.get(sessionId);
+      if (riLive) {
+        // 插话后进入新一轮：先收尾上一轮（补丁 22 保留的回复已落盘），再走下面的重试过滤
+        await finishSteerRound(sessionId, riLive, sum);
+        if (sum.round > 0) riLive.round = sum.round;
+      }
       if (riLive && sum.noToolRetryAt > 0) {
         if (riLive.chunks && riLive.chunks.some((c) => c.at < sum.noToolRetryAt)) {
           riLive.chunks = riLive.chunks.filter((c) => c.at >= sum.noToolRetryAt);
@@ -918,7 +1091,6 @@ export async function apply(ctx: Context) {
           riLive.firstChunkAt = riLive.chunks.length ? riLive.chunks[0].at : undefined;
         }
         // 同一轮被重说时，上一轮的思考段也作废；round 与执行档案一致，按当前轮保留
-        const rlLive = reasoningLive.get(sessionId);
         if (rlLive && rlLive.segs.length && sum.round > 1) {
           const kept = rlLive.segs.filter((seg) => seg.round === undefined || seg.round >= sum.round);
           if (kept.length !== rlLive.segs.length) {
@@ -977,7 +1149,12 @@ export async function apply(ctx: Context) {
   const dedupLiveParts = (sid: string, savedRow: any): { live: string; interim_parts?: Array<{ text: string; ts: string }> } => {
     let liveTxt = live.get(sid) || '';
     const savedText = savedRow && typeof savedRow.text === 'string' ? savedRow.text.trim() : '';
-    if (savedText && liveTxt.trim() && liveTxt.trim() === savedText) liveTxt = '';
+    if (savedText && liveTxt.trim()) {
+      const lt = liveTxt.trim();
+      // 上一轮回复已落盘但实时态还没切到新一轮时，实时串里会带着已落盘的前缀，去掉前缀只留新一段
+      if (lt === savedText) liveTxt = '';
+      else if (lt.startsWith(savedText)) liveTxt = lt.slice(savedText.length).trimStart();
+    }
     let ip = liveInterimParts(sid);
     if (ip && savedRow && Array.isArray(savedRow.interim_parts) && savedRow.interim_parts.length) {
       const savedSet = new Set<string>(savedRow.interim_parts.map((x: any) => String(x && x.text || '').trim()));
@@ -1054,6 +1231,7 @@ export async function apply(ctx: Context) {
       const chunks = await Promise.all(metas.map(async (m) => {
         try {
           const evs = await readHistWindow(m.id, Math.min(limit, 120));
+          await syncSteerBoundary(m.id);
           const d = decorate(m.id, evs as any[], reasons, usedReasons, interims, usedInterim);
           liveStartMap.set(m.id, d.liveStart);
           liveStepsMap.set(m.id, d.liveSteps);
@@ -1065,6 +1243,65 @@ export async function apply(ctx: Context) {
       }));
       const merged: any[] = [];
       for (const c of chunks) for (const r of c) merged.push(r);
+      const rowsBySession = new Map<string, any[]>();
+      for (let i = 0; i < metas.length; i++) rowsBySession.set(metas[i].id, chunks[i] || []);
+      // 被中断轮次的进度补位：主干不落盘这类回合（没有回复也没有过程记录），插件按存档补一条带 interrupted 标记的助手事件
+      const intrRecs = await loadInterrupted();
+      for (const rec of intrRecs) {
+        const m = metas.find((x) => x.id === rec.session);
+        if (!m) continue;
+        const srows = rowsBySession.get(rec.session) || [];
+        const txt = String(rec.text || '').trim();
+        if (txt) {
+          let dup = false;
+          for (const r of srows) {
+            if (!r || r.role !== 'assistant' || typeof r.text !== 'string') continue;
+            const t = Date.parse(r.ts || '');
+            if (!Number.isFinite(t) || t < rec.start - 1000 || t > rec.end + 3000) continue;
+            const rt = r.text.trim();
+            if (rt && (rt === txt || rt.indexOf(txt) >= 0 || txt.indexOf(rt) >= 0)) { dup = true; break; }
+          }
+          if (dup) continue;
+        }
+        let pid = '', pname = '';
+        for (const r of srows) {
+          if (r && r.role === 'user' && r.external_message_id === rec.msgId) { pid = String(r.persona_id || ''); pname = String(r.persona_name || ''); break; }
+        }
+        if (!pname) {
+          for (let i = srows.length - 1; i >= 0; i--) {
+            const r = srows[i];
+            if (r && r.role === 'assistant' && r.persona_name) { pname = String(r.persona_name); pid = String(r.persona_id || ''); break; }
+          }
+        }
+        const parts = Array.isArray(rec.parts) ? rec.parts.filter((p) => p && p.text) : [];
+        merged.push({
+          id: 'intr:' + rec.id, role: 'assistant', text: rec.text || '', ts: new Date(rec.end).toISOString(),
+          session: rec.session, session_title: m.title, platform: m.platform,
+          persona_id: pid, persona_name: pname,
+          interrupted: true, interrupt_reason: rec.error || rec.reason || '',
+          trace: { ms: Math.max(0, rec.end - rec.start), steps: Array.isArray(rec.steps) ? rec.steps : [] },
+          ...(rec.reasoning ? { reasoning: rec.reasoning } : {}),
+          ...(parts.length ? { reasoning_parts: parts.map((p) => ({ text: p.text, ts: new Date(p.start).toISOString() })) } : {}),
+          ...(rec.textStart ? { reply_ts: new Date(rec.textStart).toISOString() } : {}),
+        });
+      }
+      // 插话（steer）气泡实时补位：落盘行（external_message_id 同 mid）出现后自动去重，超时或落盘后清掉暂存
+      const savedSteerMids = new Set<string>();
+      for (const r of merged) {
+        if (r && r.role === 'user' && typeof r.external_message_id === 'string' && r.external_message_id.indexOf('steer_') === 0) savedSteerMids.add(r.external_message_id);
+      }
+      const nowMs2 = Date.now();
+      for (const [sid, arr] of [...pendingSteers.entries()]) {
+        const keep = arr.filter((it) => !savedSteerMids.has(it.mid) && nowMs2 - Date.parse(it.ts) < 5 * 60 * 1000);
+        if (keep.length) pendingSteers.set(sid, keep); else pendingSteers.delete(sid);
+      }
+      for (const [sid, arr] of pendingSteers.entries()) {
+        const m = metas.find((x) => x.id === sid);
+        for (const it of arr) merged.push({
+          id: 'steerlocal:' + it.mid, role: 'user', text: it.text, ts: it.ts,
+          external_message_id: it.mid, steered: true, session: sid, session_title: m ? m.title : sid, platform: m ? m.platform : 'web',
+        });
+      }
       merged.sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
       const tail = merged.slice(-limit);
       const lives: any[] = [];
@@ -1099,6 +1336,7 @@ export async function apply(ctx: Context) {
 
     const sessionId = url.searchParams.get('session') || await ctx.sessions.current();
     const events = await ctx.memory.readSession(sessionId, limit, before);
+    await syncSteerBoundary(sessionId);
     const d = decorate(sessionId, events as any[], reasons, usedReasons, interims, usedInterim);
     const rowsWithImages = await attachImages(d.rows as any[]);
     const liveMs = d.liveStart ? Math.max(0, Date.now() - Date.parse(d.liveStart)) : 0;
@@ -1120,7 +1358,7 @@ export async function apply(ctx: Context) {
     liveInterim.set(sessionId, []);
     const runInfo: LiveRun = { startedAt: Date.now(), chunks: [] };
     liveRuns.set(sessionId, runInfo);
-    const rs: LiveReason = { text: '', start: Date.now(), segs: [], needBreak: false, steerBreak: false, lastChunkAt: 0 };
+    const rs: LiveReason = { text: '', start: Date.now(), segs: [], needBreak: false, lastChunkAt: 0 };
     reasoningLive.set(sessionId, rs);
     lastError.delete(sessionId);
     const pics = images && images.length ? images : null;
@@ -1142,32 +1380,54 @@ export async function apply(ctx: Context) {
       const now = Date.now();
       rs.lastChunkAt = now;
       let seg = rs.segs.length ? rs.segs[rs.segs.length - 1] : null;
-      // 同一轮且没有工具调用/插话切段时续写；replace=true 表示主干把本轮已显示的别名文本换成标准字段文本
-      const sameRound = !!seg && seg.round === round && !rs.needBreak && !rs.steerBreak;
+      // 同一轮且没有工具调用切段时续写；replace=true 表示主干把本轮已显示的别名文本换成标准字段文本
+      const sameRound = !!seg && seg.round === round && !rs.needBreak;
       if (!sameRound) {
         if (seg) seg.end = now;
-        rs.needBreak = false; rs.steerBreak = false;
+        rs.needBreak = false;
         seg = { text: '', start: now, end: now, round };
         rs.segs.push(seg);
-      } else if (replace) seg.text = '';
+      } else if (replace && chunk.startsWith(seg.text)) {
+        // 网关把别名字段切成标准字段时，有的会从头重发本轮思考，有的只续发后半段；
+        // 只有新文本确实包含已显示内容才替换，否则直接续写，避免把正在显示的思考清空造成滚动回跳
+        seg.text = '';
+      }
       seg.text += chunk;
       seg.end = now;
       rs.text = rs.segs.map((s) => s.text).join('\n\n');
     };
+    // [0.1.41] 上游自带渠道进度通道（ChannelProgress，80ms 合并）：chunk / reasoning / tool / reset / end。
+    // 有 supportsProgress 就走它，没有（旧主干 + 补丁 17）退回 onChunk / onReasoning 老回调。
+    const onProgress = (events: any[]) => {
+      for (const ev of events || []) {
+        if (!ev || typeof ev !== 'object') continue;
+        if (ev.type === 'chunk' && typeof ev.text === 'string') onChunk(ev.text);
+        else if (ev.type === 'reasoning' && typeof ev.text === 'string') onReasoning(ev.text, ev.round, ev.replace === true);
+        else if (ev.type === 'reset') resetLiveText(sessionId);
+      }
+    };
     // 不 await：HTTP 立即返回，回合在后台跑
-    // 统一走 0.1.35 渠道层：openTurn 带图 + ChannelTurn.append 中途插话；回合结束后补读最终思考正文。
+    // 统一走渠道层：openTurn 带图 + ChannelTurn.append 中途插话；回合结束后补读最终思考正文。
     const job = (async () => {
       const h = getChannel();
       if (pics) await saveImages(msgId, pics);
       const msg = { peer: sessionId, sender: 'halcyon', messageId: msgId, text, ...(pics ? { images: pics } : {}) };
       const turnP = (async () => {
         await h.bind(sessionId, sessionId);
-        return h.openTurn(msg, { signal: ctrl.signal, onChunk, onReasoning });
+        const opts = h.supportsProgress === true
+          ? { signal: ctrl.signal, includeReasoning: true, onProgress }
+          : { signal: ctrl.signal, onChunk, onReasoning };
+        return h.openTurn(msg, opts);
       })();
       channelTurns.set(sessionId, turnP);
       try {
         const turn = await turnP;
-        await turn.result();
+        // [0.1.41] turn.result() 在生成失败时是 resolve 出 generation_failed / delivery_failed / uncertain，不是 reject；
+        // 不看返回值的话，出错轮次会被当成功，走不到下面的中断存档与会话背景写入
+        const tr: any = await turn.result();
+        if (tr && typeof tr.status === "string" && tr.status !== "sent" && tr.status !== "generated") {
+          if (!ctrl.signal.aborted) lastError.set(sessionId, String(tr.error || ("本轮未完成（" + tr.status + "）")));
+        }
         await pullFinalReasoning(sessionId, runInfo.startedAt);
       } finally {
         if (channelTurns.get(sessionId) === turnP) channelTurns.delete(sessionId);
@@ -1175,12 +1435,70 @@ export async function apply(ctx: Context) {
     })();
     void job.catch((e: any) => {
       if (!ctrl.signal.aborted) lastError.set(sessionId, String(e?.message ?? e));
-    }).finally(() => {
-      // 记下这条回复开始流出的时间：落盘后 decorate 用它给消息做排序键（实时态和结束后位置一致）
-      if (runInfo.firstChunkAt) saveReplyStart({ session: sessionId, at: runInfo.firstChunkAt, end: Date.now() });
+    }).finally(async () => {
       if (runs.get(sessionId) === ctrl) { runs.delete(sessionId); live.delete(sessionId); liveInterim.delete(sessionId); }
       if (liveRuns.get(sessionId) === runInfo) liveRuns.delete(sessionId);
       if (reasoningLive.get(sessionId) === rs) reasoningLive.delete(sessionId);
+      // 用户中断或本轮出错：被中断的这一轮没有落盘消息，半截正文起点与思考不存档，避免被错挂到上一条回复上；
+      // 但插话前那一轮的回复已经落盘（补丁 22），它对应的思考段仍要补存
+      const failed = ctrl.signal.aborted || lastError.has(sessionId);
+      if (failed) {
+        // 中断进度存档：半截正文、思考段、已跑过的工具步骤按这一轮的范围截出来，供 /api/messages 补「已中断」事件
+        try {
+          const rowsA = await readLiveArchive(sessionId, runInfo);
+          const sumA = summarizeArchive(rowsA);
+          const cut = rs.steerAfterRound;
+          let roundStart = runInfo.startedAt;
+          if (cut !== undefined) {
+            const prev = sumA.modelResults.find((r) => r.round === cut);
+            const prevTs = prev && typeof prev.ts === 'string' ? Date.parse(prev.ts) : NaN;
+            if (Number.isFinite(prevTs)) roundStart = prevTs;
+          }
+          const chunksA = (runInfo.chunks || []).filter((c) => c.at >= roundStart);
+          const partial = chunksA.map((c) => c.text).join('');
+          const segsA = rs.segs.filter((s) => cut === undefined || (s.round ?? 0) > cut);
+          const partsA = segsA.map((s) => ({ text: s.text.trim(), start: s.start, end: s.end })).filter((p) => p.text);
+          const rtxt = (partsA.length ? partsA.map((p) => p.text).join('\n\n') : segsA.map((s) => s.text).join('\n\n')).trim();
+          const minRound = rs.turnStartRound;
+          let stepsA = buildLiveSteps(sumA.tools.filter((t) => {
+            const tr = Number(t.round) || 0;
+            if (cut !== undefined) return tr > cut;
+            if (minRound !== undefined) return tr >= minRound;
+            return true;
+          }), []);
+          stepsA = stepsA.map((st) => (st && st.status === 'running') ? { ...st, status: 'cancelled', ok: false } : st);
+          const aborted = ctrl.signal.aborted;
+          await saveInterrupted({
+            id: 'intr_' + msgId, session: sessionId, msgId,
+            start: roundStart, end: Date.now(),
+            reason: aborted ? 'aborted' : 'error',
+            error: aborted ? '' : (lastError.get(sessionId) || ''),
+            text: partial,
+            ...(chunksA.length ? { textStart: chunksA[0].at } : {}),
+            ...(rtxt ? { reasoning: rtxt, parts: partsA } : {}),
+            steps: stepsA,
+          });
+          // 同一份进度再写进主干会话背景，让模型下一轮能看到上一轮被中断时做到哪
+          await saveInterruptedContext(sessionId, msgId, text, {
+            aborted, error: aborted ? '' : (lastError.get(sessionId) || ''),
+            partial, reasoning: rtxt, steps: stepsA, at: Date.now(),
+          });
+        } catch { /* 中断进度存档失败不影响收尾 */ }
+        if (rs.steerAfterRound !== undefined) {
+          if (runInfo.firstChunkAt) saveReplyStart({ session: sessionId, at: runInfo.firstChunkAt, end: Date.now() });
+          const cutRound = rs.steerAfterRound;
+          const parts = rs.segs.filter((s) => (s.round ?? 0) <= cutRound)
+            .map((s) => ({ text: s.text.trim(), start: s.start, end: s.end })).filter((p) => p.text);
+          if (parts.length) {
+            const end = Math.max(...parts.map((p) => p.end));
+            void saveReason({ session: sessionId, start: parts[0].start, end, ms: Math.max(0, end - parts[0].start), text: parts.map((p) => p.text).join('\n\n'), parts });
+          }
+        }
+        drainQueue(sessionId);
+        return;
+      }
+      // 记下这条回复开始流出的时间：落盘后 decorate 用它给消息做排序键（实时态和结束后位置一致）
+      if (runInfo.firstChunkAt) saveReplyStart({ session: sessionId, at: runInfo.firstChunkAt, end: Date.now() });
       const parts = rs.segs.map((s) => ({ text: s.text.trim(), start: s.start, end: s.end })).filter((p) => p.text);
       const txt = (parts.length ? parts.map((p) => p.text).join('\n\n') : rs.text).trim();
       if (txt) void saveReason({ session: sessionId, start: rs.start, end: Date.now(), ms: Math.max(0, Date.now() - rs.start), text: txt, ...(parts.length ? { parts } : {}) });
@@ -1209,9 +1527,18 @@ export async function apply(ctx: Context) {
     const res = await turn.append({ peer: sessionId, sender: 'halcyon', messageId: mid, text });
     const entered = res && (res.status === 'accepted' || res.status === 'duplicate');
     if (entered) {
-      const rl = reasoningLive.get(sessionId); if (rl) rl.steerBreak = true;
-      // 插话进来后，正在生成的这段回复会被主干丢弃（input.tryFinish 失败 → notifyReset），半截文字一并清掉
-      resetLiveText(sessionId);
+      // 插话落盘有延迟（主干到轮次收尾才写进会话记录），先本地记下来让对话页立刻在后续思考之前显示这条插话
+      const ps = pendingSteers.get(sessionId) || [];
+      if (!ps.some((x) => x.mid === mid)) ps.push({ mid, text, ts: new Date().toISOString() });
+      pendingSteers.set(sessionId, ps);
+      // 主干补丁 22：插话前的最终回复不再丢弃，会作为正式 assistant 消息落盘，下一轮带着插话接着答。
+      // 这里只记住插话所在轮次，等下一轮开始（执行档案 round 增加）再收尾上一轮实时正文与思考段，不再转存过程段。
+      const rl = reasoningLive.get(sessionId);
+      if (rl) {
+        const ri = liveRuns.get(sessionId);
+        const lastSegRound = rl.segs.length ? (rl.segs[rl.segs.length - 1].round || 0) : 0;
+        rl.steerAfterRound = Math.max(1, ri?.round || 0, lastSegRound);
+      }
     }
     return { ok: entered, status: res?.status || 'closed', reason: res?.reason || res?.error || '' };
   };

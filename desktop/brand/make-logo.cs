@@ -8,17 +8,22 @@ using System.IO;
 // Halcyon 标记生成器：圆角透明底 + 四角星 + 三道斜向水波
 // 蓝主题：熄星（只留轮廓）、亮波（三道都点亮）
 // 紫/青/粉/灰：亮星（随主题色，带立体感）、波纹只留很淡的轮廓
+// GPT/Claude/Gemini/DeepSeek：空心描边星（随主题色）、淡蓝水线
 // 底色纯透明，不画任何底
 class MakeLogo
 {
     // 水波统一用主题蓝（Accent("blue") 略提亮一档）
     const int WaveR = 110, WaveG = 134, WaveB = 255;
-    static readonly string[] Schemes = { "blue", "purple", "cyan", "pink", "gray" };
+    static readonly string[] Schemes = { "blue", "purple", "cyan", "pink", "gray", "gpt", "claude", "gemini", "deepseek" };
 
     static Color Accent(string scheme)
     {
         switch (scheme)
         {
+            case "gpt": return Color.FromArgb(211, 203, 226);
+            case "claude": return Color.FromArgb(226, 135, 88);
+            case "gemini": return Color.FromArgb(191, 158, 243);
+            case "deepseek": return Color.FromArgb(68, 80, 130);
             case "purple": return Color.FromArgb(146, 102, 255);
             case "cyan": return Color.FromArgb(14, 143, 160);
             case "pink": return Color.FromArgb(214, 86, 142);
@@ -180,7 +185,8 @@ class MakeLogo
             g.Clear(Color.Transparent);
             float s = C;
             bool tiny = S <= 24;
-            bool lit = scheme == "blue";
+            bool outline = scheme == "blue" || scheme == "gpt" || scheme == "claude" || scheme == "gemini" || scheme == "deepseek";
+            bool brightWave = scheme == "blue";
             Color acc = Accent(scheme);
 
             float cx = 0.5f, cy = tiny ? 0.355f : 0.345f;
@@ -192,7 +198,7 @@ class MakeLogo
             {
                 g.SetClip(tile);
 
-                if (lit)
+                if (outline)
                 {
                     // 熄星：只留轮廓，里头一点薄光让剪影立得住
                     using (var sp = Star(cx * s, cy * s, r * s, r * s, k))
@@ -212,9 +218,9 @@ class MakeLogo
                 }
 
                 // 水波：斜向三道
-                int a1 = lit ? 255 : 92;
-                int a2 = lit ? 240 : 72;
-                int a3 = lit ? 215 : 56;
+                int a1 = brightWave ? 255 : 92;
+                int a2 = brightWave ? 240 : 72;
+                int a3 = brightWave ? 215 : 56;
                 if (tiny)
                 {
                     Wave(g, s, 0.690f, 0.14f, 0.86f, 0.046f, 0.050f, a1, 0f, slope);
